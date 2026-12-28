@@ -1,0 +1,28 @@
+/// Failsafe trigger classification for the independent safety supervisor (BF-005).
+namespace bloodflight.safety
+
+/// Explicit cause explaining why actuator output is inhibited or failsafe latched.
+@derive(Copy, Eq, Hash)
+pub enum FailsafeReason {
+    None
+    NotArmed
+    KillSwitch
+    SensorFault
+    SensorStale
+    EstimatorFault
+    RcLinkLost
+    WatchdogExpired
+    ManualDisarm
+    InvalidMotorOutput
+}
+
+/// Classify the highest-priority active fault from `h`, or `.None` if nominal.
+pub fn detect_failsafe(h: HealthSnapshot) -> FailsafeReason {
+    if h.kill_switch { return .KillSwitch }
+    if !h.imu_valid { return .SensorFault }
+    if !h.imu_fresh { return .SensorStale }
+    if !h.estimator_healthy { return .EstimatorFault }
+    if !h.watchdog_ok { return .WatchdogExpired }
+    if !h.rc_fresh { return .RcLinkLost }
+    .None
+}

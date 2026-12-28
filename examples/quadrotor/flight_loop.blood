@@ -1,0 +1,123 @@
+/// Integrated Track A single-tick flight-control pipeline (hardware-independent).
+/// Connects: sensor validation -> calibration -> complementary filter -> attitude controller
+///           -> rate controller -> Quad-X allocation -> watchdog -> independent safety supervisor.
+namespace bloodflight.examples.quadrotor
+
+/// Complete stateful flight-control pipeline instance (zero heap allocation, `caps: []`).
+@derive(Eq)
+pub struct FlightStack {
+    pub imu_spec: bloodflight.drivers.ImuSpec = bloodflight.drivers.ImuSpec {}
+    pub calibration: bloodflight.estimation.ImuCalibration = bloodflight.estimation.ImuCalibration {}
+    pub estimator: bloodflight.estimation.ComplementaryFilter = bloodflight.estimation.ComplementaryFilter {}
+    pub att_config: bloodflight.control.AttitudeControllerConfig = bloodflight.control.AttitudeControllerConfig {}
+    pub rate_ctrl: bloodflight.control.RateController = bloodflight.control.RateController {}
+    pub watchdog: bloodflight.middleware.Watchdog = bloodflight.middleware.Watchdog {}
+    pub supervisor: bloodflight.safety.SafetySupervisor = bloodflight.safety.SafetySupervisor {}
+    pub last_imu_ts: bloodflight.core.types.Timestamp = bloodflight.core.types.Timestamp.ZERO
+    pub has_imu_ts: bool = false
+    pub yaw_setpoint_rad: f64 = 0.0
+}
+
+/// Execute one deterministic flight-control cycle at monotonic time `now` with step `dt_s`.
+/// Fail-closed: any sensor, estimator, or control error forces `FaultLocked` and zeroed motors.
+pub fn FlightStack.step(
+    mut stack: FlightStack,
+    raw_imu: bloodflight.core.messaging.ImuSample,
+    rc: bloodflight.drivers.RcSetpoint,
+    now: bloodflight.core.types.Timestamp,
+    dt_s: f64,
+    feed_watchdog: bool,
+) -> bloodflight.safety.AuthorizedActuatorOutput {
+    if feed_watchdog {
+        stack.watchdog.feed(now)
+    }
+
+    let imu_ok = (try bloodflight.drivers.validate_imu_sample(
+        raw_imu,
+        stack.imu_spec,
+        stack.last_imu_ts,
+        stack.has_imu_ts,
+        now,
+    )) is .Ok(_)
+
+    let est_valid = false
+    let est_health = bloodflight.estimation.EstimatorHealth.Faulted
+    let est_q = stack.estimator.orientation
+    let body_rate = bloodflight.core.types.AngularVelocity {}
+
+    if imu_ok {
+        let cal_res = try bloodflight.estimation.apply_imu_calibration(raw_imu, stack.calibration)
+        if cal_res is .Ok(cal_imu) {
+            stack.last_imu_ts = cal_imu.header.timestamp
+            stack.has_imu_ts = true
+            let est_res = try stack.estimator.update(cal_imu, dt_s)
+            if est_res is .Ok(est) {
+                est_valid = true
+                est_health = est.health
+                est_q = est.orientation
+                body_rate = est.body_rate
+            } else {
+                est_health = stack.estimator.health
+            }
+        }
+    }
+
+    let health = bloodflight.safety.evaluate_health(
+        imu_ok && est_valid,
+        raw_imu.header.timestamp,
+        stack.supervisor.config.imu_max_age,
+        est_health,
+        rc,
+        stack.supervisor.config.rc_max_age,
+        stack.watchdog,
+        now,
+        stack.supervisor.config.arm_max_throttle,
+    )
+
+    stack.supervisor.step(health)
+
+    // Always reset PID integrators when not Armed so stale state never jumps on re-arm.
+    let armed = stack.supervisor.state is .Armed
+    if !armed {
+        stack.rate_ctrl.reset()
+        let euler_res = try bloodflight.estimation.euler_from_quaternion(est_q)
+        if euler_res is .Ok(eu) { stack.yaw_setpoint_rad = eu.yaw_rad }
+    }
+
+    // Control computes *desired* motor outputs only; `supervisor.gate_outputs` is the sole authority.
+    let desired = bloodflight.control.DesiredMotorCommands {}
+    if est_valid && armed {
+        let tgt_q_res = try bloodflight.control.target_quaternion_from_sticks(
+            stack.att_config,
+            rc.roll_rad,
+            rc.pitch_rad,
+            stack.yaw_setpoint_rad,
+        )
+        if tgt_q_res is .Ok(tgt_q) {
+            let rate_sp_res = try bloodflight.control.compute_attitude_rate_setpoint(
+                stack.att_config,
+                est_q,
+                tgt_q,
+                rc.yaw_rate_rad_s,
+            )
+            if rate_sp_res is .Ok(rate_sp) {
+                let allow_i = rc.throttle > 0.08
+                let wrench_res = try stack.rate_ctrl.update(
+                    rate_sp,
+                    body_rate,
+                    rc.throttle,
+                    dt_s,
+                    allow_i,
+                )
+                if wrench_res is .Ok(wrench) {
+                    let alloc_res = try bloodflight.control.allocate_quad_x(wrench)
+                    if alloc_res is .Ok(d) {
+                        desired = d
+                    }
+                }
+            }
+        }
+    }
+
+    stack.supervisor.gate_outputs(desired)
+}

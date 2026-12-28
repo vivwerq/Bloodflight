@@ -1,0 +1,112 @@
+/// IMU sensor calibration models and stationary gyro-bias estimator (BF-002).
+/// Pure Blood, zero heap allocation, explicit rejection of invalid scales or non-finite samples.
+namespace bloodflight.estimation
+
+/// Explicit errors for calibration configuration and application.
+@derive(Copy, Eq)
+pub enum CalibrationError {
+    NonFiniteParameter
+    InvalidScale
+    InvalidSample
+    NotConverged
+}
+
+/// Axis-aligned bias and scale calibration for a 6-axis IMU.
+/// `calibrated = (raw - bias) * scale`
+@derive(Copy, Eq)
+pub struct ImuCalibration {
+    pub gyro_bias: bloodflight.core.types.Vec3 = bloodflight.core.types.Vec3.ZERO
+    pub gyro_scale: bloodflight.core.types.Vec3 = bloodflight.core.types.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub accel_bias: bloodflight.core.types.Vec3 = bloodflight.core.types.Vec3.ZERO
+    pub accel_scale: bloodflight.core.types.Vec3 = bloodflight.core.types.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+}
+
+/// Validate that biases and scales are finite and scales are strictly positive.
+pub fn ImuCalibration.validate(cal: ImuCalibration) -> () fails { CalibrationError } {
+    if !cal.gyro_bias.is_finite()
+        || !cal.gyro_scale.is_finite()
+        || !cal.accel_bias.is_finite()
+        || !cal.accel_scale.is_finite()
+    {
+        fail .NonFiniteParameter
+    }
+    if cal.gyro_scale.x <= 0.0 || cal.gyro_scale.y <= 0.0 || cal.gyro_scale.z <= 0.0 {
+        fail .InvalidScale
+    }
+    if cal.accel_scale.x <= 0.0 || cal.accel_scale.y <= 0.0 || cal.accel_scale.z <= 0.0 {
+        fail .InvalidScale
+    }
+}
+
+/// Apply bias/scale calibration to an `ImuSample`, preserving header metadata and validating output finiteness.
+pub fn apply_imu_calibration(
+    raw: bloodflight.core.messaging.ImuSample,
+    cal: ImuCalibration,
+) -> bloodflight.core.messaging.ImuSample fails { CalibrationError } {
+    cal.validate()?
+    if !raw.is_usable() { fail .InvalidSample }
+    let w = raw.angular_velocity.rad_per_sec.sub(cal.gyro_bias).mul_elem(cal.gyro_scale)
+    let a = raw.acceleration.m_per_s2.sub(cal.accel_bias).mul_elem(cal.accel_scale)
+    if !w.is_finite() || !a.is_finite() { fail .InvalidSample }
+    bloodflight.core.messaging.ImuSample {
+        header: raw.header,
+        angular_velocity: bloodflight.core.types.AngularVelocity { rad_per_sec: w },
+        acceleration: bloodflight.core.types.Acceleration { m_per_s2: a },
+        temperature_c: raw.temperature_c,
+    }
+}
+
+/// Accumulates stationary gyro samples to estimate static bias with motion rejection.
+@derive(Copy, Eq)
+pub struct GyroBiasEstimator {
+    sum: bloodflight.core.types.Vec3 = bloodflight.core.types.Vec3.ZERO
+    count: u64 = 0
+    max_motion_rad_s: f64 = 0.08 // ~4.6 deg/s stillness gate
+    target_samples: u64 = 200
+}
+
+/// Create a stationary gyro-bias estimator requiring `target_samples` still samples.
+pub fn GyroBiasEstimator.new(
+    target_samples: u64,
+    max_motion_rad_s: f64,
+) -> GyroBiasEstimator fails { CalibrationError } {
+    if target_samples == 0 || !std.f64.is_finite(max_motion_rad_s) || max_motion_rad_s <= 0.0 {
+        fail .NonFiniteParameter
+    }
+    GyroBiasEstimator {
+        sum: bloodflight.core.types.Vec3.ZERO,
+        count: 0,
+        max_motion_rad_s,
+        target_samples,
+    }
+}
+
+/// Feed one IMU sample. Resets accumulation if excessive angular motion is detected.
+/// Returns `true` when `target_samples` stationary samples have been collected.
+pub fn GyroBiasEstimator.push(
+    mut est: GyroBiasEstimator,
+    sample: bloodflight.core.messaging.ImuSample,
+) -> bool fails { CalibrationError } {
+    if !sample.is_usable() { fail .InvalidSample }
+    if sample.angular_velocity.magnitude() > est.max_motion_rad_s {
+        est.sum = bloodflight.core.types.Vec3.ZERO
+        est.count = 0
+        return false
+    }
+    if est.count < est.target_samples {
+        est.sum = est.sum.add(sample.angular_velocity.rad_per_sec)
+        est.count += 1
+    }
+    est.count >= est.target_samples
+}
+
+/// Return the estimated gyro bias vector once converged; fails otherwise.
+pub fn GyroBiasEstimator.bias(
+    est: GyroBiasEstimator,
+) -> bloodflight.core.types.Vec3 fails { CalibrationError } {
+    if est.count < est.target_samples || est.target_samples == 0 { fail .NotConverged }
+    let inv = 1.0 / est.count.to_f64()
+    let out = est.sum.scale(inv)
+    if !out.is_finite() { fail .NonFiniteParameter }
+    out
+}

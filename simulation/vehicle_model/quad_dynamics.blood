@@ -1,0 +1,125 @@
+/// Hardware-independent 6-DOF rigid-body quadcopter dynamics in NED/FRD (BF-006).
+/// Suitable for deterministic closed-loop attitude, disturbance, and failsafe regression testing.
+namespace bloodflight.simulation
+
+/// Full rigid-body physical state of the simulated quadcopter.
+@derive(Eq)
+pub struct QuadDynamics {
+    pub params: bloodflight.vehicle.QuadXParams = bloodflight.vehicle.QuadXParams {}
+    pub position_ned_m: bloodflight.core.types.Vec3 = bloodflight.core.types.Vec3.ZERO
+    pub velocity_ned_m_s: bloodflight.core.types.Vec3 = bloodflight.core.types.Vec3.ZERO
+    pub orientation: bloodflight.core.types.Quaternion = bloodflight.core.types.Quaternion.IDENTITY
+    pub omega_body_rad_s: bloodflight.core.types.Vec3 = bloodflight.core.types.Vec3.ZERO
+    pub last_accel_world_m_s2: bloodflight.core.types.Vec3 = bloodflight.core.types.Vec3.ZERO
+    pub motors: MotorArray = MotorArray {}
+    pub time: bloodflight.core.types.Timestamp = bloodflight.core.types.Timestamp.ZERO
+    pub seq: u64 = 0
+}
+
+/// Step physics forward by `dt_s` given authorized motor commands `[0, 1]` and optional
+/// external disturbance force (world NED, N) and torque (body FRD, N·m).
+pub fn QuadDynamics.step(
+    mut sim: QuadDynamics,
+    motor_cmd: [f64; 4],
+    disturbance_force_ned_n: bloodflight.core.types.Vec3,
+    disturbance_torque_body_nm: bloodflight.core.types.Vec3,
+    dt_s: f64,
+) -> () fails { bloodflight.core.types.MathError } {
+    sim.motors.step(motor_cmd, sim.params.motor_tau_s, dt_s)
+
+    // Sum per-motor thrusts and compute body FRD torques matching vehicle/quad_x.blood signs:
+    // +roll (right wing down) comes from left motors (-y), +pitch (nose up) from front motors (+x).
+    let total_thrust_n = 0.0
+    let tx = 0.0
+    let ty = 0.0
+    let tz = 0.0
+    for i in 0..4 {
+        let f_i = sim.motors.state[i] * sim.params.max_thrust_per_motor_n
+        let (x_m, y_m, yaw_sign) = sim.params.motor_geometry(i)
+        total_thrust_n += f_i
+        tx += -y_m * f_i
+        ty += x_m * f_i
+        tz += yaw_sign * sim.params.yaw_drag_ratio_m * f_i
+    }
+
+    let torque = bloodflight.core.types.Vec3.new(tx, ty, tz).add(disturbance_torque_body_nm)
+
+    // Euler rotational equations: I * omega_dot = torque - omega × (I * omega)
+    let w = sim.omega_body_rad_s
+    let iw = bloodflight.core.types.Vec3.new(
+        sim.params.ixx_kg_m2 * w.x,
+        sim.params.iyy_kg_m2 * w.y,
+        sim.params.izz_kg_m2 * w.z,
+    )
+    let coriolis = w.cross(iw)
+    let net_t = torque.sub(coriolis)
+    let w_dot = bloodflight.core.types.Vec3.new(
+        net_t.x / sim.params.ixx_kg_m2,
+        net_t.y / sim.params.iyy_kg_m2,
+        net_t.z / sim.params.izz_kg_m2,
+    )
+    let next_w = w.add(w_dot.scale(dt_s))
+    if !next_w.is_finite() { fail .NonFiniteInput }
+
+    // Integrate orientation using midpoint angular velocity
+    let mid_w = w.add(next_w).scale(0.5)
+    let w_norm = mid_w.norm()
+    let next_q = if w_norm > 1.0e-12 {
+        let dq = bloodflight.core.types.Quaternion.from_axis_angle(mid_w, w_norm * dt_s)?
+        sim.orientation.mul(dq).try_normalize()?.canonicalize()
+    } else {
+        sim.orientation
+    }
+
+    // Translational forces in world NED: thrust acts along body -Z (upward)
+    let thrust_body = bloodflight.core.types.Vec3.new(0.0, 0.0, -total_thrust_n)
+    let thrust_ned = sim.orientation.try_rotate_vec3(thrust_body)?
+    let gravity_ned = bloodflight.core.types.Vec3.new(
+        0.0,
+        0.0,
+        sim.params.mass_kg * bloodflight.core.types.GRAVITY_M_S2,
+    )
+    let drag_ned = sim.velocity_ned_m_s.scale(-0.15)
+    let accel_ned = thrust_ned
+        .add(gravity_ned)
+        .add(drag_ned)
+        .add(disturbance_force_ned_n)
+        .scale(1.0 / sim.params.mass_kg)
+
+    sim.omega_body_rad_s = next_w
+    sim.orientation = next_q
+    sim.last_accel_world_m_s2 = accel_ned
+    sim.velocity_ned_m_s = sim.velocity_ned_m_s.add(accel_ned.scale(dt_s))
+    sim.position_ned_m = sim.position_ned_m.add(sim.velocity_ned_m_s.scale(dt_s))
+
+    let dt_us = (dt_s * 1.0e6).round().to_u64()
+    sim.time = sim.time.wrapping_add(bloodflight.core.types.Duration.from_us(dt_us))
+    sim.seq += 1
+}
+
+/// Sample an ideal (optionally biased) IMU reading from the current simulated rigid-body state.
+/// Specific force in body FRD: `a_body = R_bw * (a_world - g_world)`.
+/// At stationary hover (`a_world = 0`, `g_world = (0, 0, +g)`), yields `(0, 0, -g)`.
+pub fn QuadDynamics.read_imu(
+    sim: QuadDynamics,
+    gyro_bias: bloodflight.core.types.Vec3,
+    accel_bias: bloodflight.core.types.Vec3,
+) -> bloodflight.core.messaging.ImuSample fails { bloodflight.core.types.MathError } {
+    let g_ned = bloodflight.core.types.Vec3.new(0.0, 0.0, bloodflight.core.types.GRAVITY_M_S2)
+    let spec_force_ned = sim.last_accel_world_m_s2.sub(g_ned)
+    let spec_force_body = sim.orientation.try_inverse_rotate_vec3(spec_force_ned)?
+    bloodflight.core.messaging.ImuSample {
+        header: bloodflight.core.messaging.MessageHeader {
+            seq: sim.seq,
+            timestamp: sim.time,
+            validity: .Valid,
+        },
+        angular_velocity: bloodflight.core.types.AngularVelocity {
+            rad_per_sec: sim.omega_body_rad_s.add(gyro_bias),
+        },
+        acceleration: bloodflight.core.types.Acceleration {
+            m_per_s2: spec_force_body.add(accel_bias),
+        },
+        temperature_c: 25.0,
+    }
+}

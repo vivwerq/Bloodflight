@@ -1,0 +1,198 @@
+/// Quaternion-based Mahony / PI complementary attitude filter (BF-003).
+///
+/// Fuses body-frame gyro rates (`rad/s`) with specific-force accelerometer measurements (`m/s²`):
+/// - In NED/FRD convention, a stationary level accelerometer measures `(0, 0, -g)`.
+/// - Accelerometer correction is gated to `[accel_min_g, accel_max_g]` to reject free-fall and
+///   high-G impact/thrust transients.
+/// - Integral bias estimate is clamped to `max_bias_rad_s` to prevent windup.
+/// - Zero heap allocation and explicit fault tracking (`EstimatorHealth.Faulted`).
+namespace bloodflight.estimation
+
+/// Tuning and gating parameters for `ComplementaryFilter`.
+@derive(Copy, Eq)
+pub struct ComplementaryConfig {
+    pub kp: f64 = 1.5
+    pub ki: f64 = 0.05
+    pub accel_min_g: f64 = 0.65
+    pub accel_max_g: f64 = 1.35
+    pub max_bias_rad_s: f64 = 0.25
+    pub max_dt_s: f64 = 0.05
+    pub max_consecutive_faults: u64 = 5
+}
+
+/// Stateful quaternion complementary filter (zero heap allocation).
+@derive(Eq)
+pub struct ComplementaryFilter {
+    pub config: ComplementaryConfig = ComplementaryConfig {}
+    pub orientation: bloodflight.core.types.Quaternion = bloodflight.core.types.Quaternion.IDENTITY
+    pub integral_bias: bloodflight.core.types.Vec3 = bloodflight.core.types.Vec3.ZERO
+    pub last_ts: bloodflight.core.types.Timestamp = bloodflight.core.types.Timestamp.ZERO
+    pub initialized: bool = false
+    pub consecutive_faults: u64 = 0
+    pub health: EstimatorHealth = .Uninitialized
+}
+
+/// Validate filter configuration parameters.
+pub fn ComplementaryConfig.validate(cfg: ComplementaryConfig) -> () fails { EstimatorError } {
+    if !std.f64.is_finite(cfg.kp) || cfg.kp < 0.0 { fail .InvalidConfig }
+    if !std.f64.is_finite(cfg.ki) || cfg.ki < 0.0 { fail .InvalidConfig }
+    if !std.f64.is_finite(cfg.accel_min_g) || !std.f64.is_finite(cfg.accel_max_g) {
+        fail .InvalidConfig
+    }
+    if cfg.accel_min_g <= 0.0 || cfg.accel_max_g <= cfg.accel_min_g { fail .InvalidConfig }
+    if !std.f64.is_finite(cfg.max_bias_rad_s) || cfg.max_bias_rad_s < 0.0 { fail .InvalidConfig }
+    if !std.f64.is_finite(cfg.max_dt_s) || cfg.max_dt_s <= 0.0 { fail .InvalidConfig }
+    if cfg.max_consecutive_faults == 0 { fail .InvalidConfig }
+}
+
+/// Construct a new uninitialized `ComplementaryFilter`.
+pub fn ComplementaryFilter.new(cfg: ComplementaryConfig) -> ComplementaryFilter fails { EstimatorError } {
+    cfg.validate()?
+    ComplementaryFilter { config: cfg }
+}
+
+/// Initialize roll and pitch directly from a stationary accelerometer sample (yaw = 0).
+/// Specific force for level attitude is `(0, 0, -g)`, so apparent down is `-accel`.
+pub fn ComplementaryFilter.init_from_accel(
+    mut f: ComplementaryFilter,
+    sample: bloodflight.core.messaging.ImuSample,
+) -> AttitudeEstimate fails { EstimatorError } {
+    if !sample.is_usable() {
+        f.consecutive_faults += 1
+        f.health = .Faulted
+        fail .InvalidSample
+    }
+    let up = sample.acceleration.m_per_s2.neg().try_normalize_min(1.0) catch {
+        _ => {
+            f.consecutive_faults += 1
+            f.health = .Faulted
+            fail .InvalidSample
+        }
+    }
+    // Apparent down vector `d = -accel / |accel|`; level down is (0, 0, 1).
+    let roll = std.f64.atan2(up.y, up.z)
+    let pitch = std.f64.atan2(-up.x, std.f64.sqrt(up.y * up.y + up.z * up.z))
+    let q = quaternion_from_euler(roll, pitch, 0.0) catch {
+        _ => {
+            f.health = .Faulted
+            fail .Diverged
+        }
+    }
+    f.orientation = q
+    f.integral_bias = bloodflight.core.types.Vec3.ZERO
+    f.last_ts = sample.header.timestamp
+    f.initialized = true
+    f.consecutive_faults = 0
+    f.health = .Healthy
+    AttitudeEstimate {
+        orientation: q,
+        body_rate: sample.angular_velocity,
+        timestamp: sample.header.timestamp,
+        health: .Healthy,
+        accel_innovation_rad: 0.0,
+        consecutive_faults: 0,
+    }
+}
+
+priv fn clamp_vec_sym(
+    v: bloodflight.core.types.Vec3,
+    lim: f64,
+) -> bloodflight.core.types.Vec3 {
+    let cx = if v.x < -lim { -lim } else if v.x > lim { lim } else { v.x }
+    let cy = if v.y < -lim { -lim } else if v.y > lim { lim } else { v.y }
+    let cz = if v.z < -lim { -lim } else if v.z > lim { lim } else { v.z }
+    bloodflight.core.types.Vec3 { x: cx, y: cy, z: cz }
+}
+
+/// Update attitude estimate with one calibrated IMU sample and explicit elapsed time `dt_s`.
+pub fn ComplementaryFilter.update(
+    mut f: ComplementaryFilter,
+    sample: bloodflight.core.messaging.ImuSample,
+    dt_s: f64,
+) -> AttitudeEstimate fails { EstimatorError } {
+    if !sample.is_usable() {
+        f.consecutive_faults += 1
+        if f.consecutive_faults >= f.config.max_consecutive_faults { f.health = .Faulted }
+        fail .InvalidSample
+    }
+    if !std.f64.is_finite(dt_s) || dt_s <= 0.0 || dt_s > f.config.max_dt_s {
+        f.consecutive_faults += 1
+        if f.consecutive_faults >= f.config.max_consecutive_faults { f.health = .Faulted }
+        fail .InvalidDt
+    }
+    if !f.initialized {
+        return f.init_from_accel(sample)?
+    }
+
+    // Squared gravity gate avoids a sqrt when accel is rejected.
+    let acc_v = sample.acceleration.m_per_s2
+    let a_n2 = acc_v.norm_sq()
+    let g_lo = f.config.accel_min_g * bloodflight.core.types.GRAVITY_M_S2
+    let g_hi = f.config.accel_max_g * bloodflight.core.types.GRAVITY_M_S2
+    let accel_ok = std.f64.is_finite(a_n2)
+        && a_n2 >= g_lo * g_lo
+        && a_n2 <= g_hi * g_hi
+
+    let corr = bloodflight.core.types.Vec3.ZERO
+    let innov = 0.0
+    if accel_ok {
+        // Measured body-frame direction of gravity down = -specific_force / |specific_force|.
+        let inv_a = 1.0 / std.f64.sqrt(a_n2)
+        let meas_down = acc_v.scale(-inv_a)
+        // Estimated body-frame direction of gravity down = R_bw * (0, 0, 1) (closed form).
+        let est_down = f.orientation.inv_rotate_unit_z()
+        // Error vector rotates estimated down toward measured down: e = meas_down × est_down
+        let err = meas_down.cross(est_down)
+        innov = err.norm()
+        if f.config.ki > 0.0 {
+            let next_i = f.integral_bias.add(err.scale(f.config.ki * dt_s))
+            f.integral_bias = clamp_vec_sym(next_i, f.config.max_bias_rad_s)
+        }
+        corr = err.scale(f.config.kp).add(f.integral_bias)
+    } else {
+        corr = f.integral_bias
+    }
+
+    let omega = sample.angular_velocity.rad_per_sec.add(corr)
+    let ax = omega.x * (dt_s * 0.5)
+    let ay = omega.y * (dt_s * 0.5)
+    let az = omega.z * (dt_s * 0.5)
+    let a2 = ax * ax + ay * ay + az * az
+    let dq = if a2 < 1.0e-4 {
+        // Exact to <5e-10 rad at |omega * dt / 2| < 0.01 rad; renormalized below.
+        let s = 1.0 - a2 * (1.0 / 6.0)
+        let c = 1.0 - a2 * 0.5
+        bloodflight.core.types.Quaternion { w: c, x: ax * s, y: ay * s, z: az * s }
+    } else {
+        let a = std.f64.sqrt(a2)
+        let s = std.f64.sin(a) / a
+        let c = std.f64.cos(a)
+        bloodflight.core.types.Quaternion { w: c, x: ax * s, y: ay * s, z: az * s }
+    }
+
+    let next_q = f.orientation.mul(dq).try_normalize() catch {
+        _ => {
+            f.health = .Faulted
+            fail .Diverged
+        }
+    }
+    let canon_q = next_q.canonicalize()
+    if !canon_q.is_finite() {
+        f.health = .Faulted
+        fail .Diverged
+    }
+
+    f.orientation = canon_q
+    f.last_ts = sample.header.timestamp
+    f.consecutive_faults = 0
+    f.health = if accel_ok { .Healthy } else { .DegradedAccelRejected }
+
+    AttitudeEstimate {
+        orientation: canon_q,
+        body_rate: sample.angular_velocity,
+        timestamp: sample.header.timestamp,
+        health: f.health,
+        accel_innovation_rad: innov,
+        consecutive_faults: 0,
+    }
+}

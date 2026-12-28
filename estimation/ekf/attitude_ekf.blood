@@ -1,0 +1,373 @@
+/// 6-state Error-State Attitude Kalman Filter (ESKF) for BF-003 (Track A, experimental).
+///
+/// State vector (error state): `dx = [dtheta_x, dtheta_y, dtheta_z, dbias_x, dbias_y, dbias_z]`.
+/// Nominal state: Hamilton quaternion `orientation` (body FRD -> world NED) + `gyro_bias` (`rad/s`).
+/// Covariance `P` is a 6×6 row-major matrix stored inline (`[f64; 36]`, zero heap allocation).
+///
+/// Measurement update fuses gravity direction from the accelerometer (`-accel / |accel|`)
+/// inside the `[accel_min_g, accel_max_g]` gate using the exact 3×3 innovation covariance
+/// `S = H P Hᵀ + R` inverted via `Matrix3.try_inverse`, followed by symmetry enforcement,
+/// positive-diagonal guard, and multiplicative quaternion error injection.
+namespace bloodflight.estimation
+
+/// Tuning parameters for the 6-state attitude ESKF.
+@derive(Copy, Eq)
+pub struct EkfConfig {
+    pub gyro_noise_var: f64 = 1.0e-4      // (rad/s)^2 * s
+    pub gyro_bias_walk_var: f64 = 1.0e-6  // (rad/s^2)^2 * s
+    pub accel_meas_var: f64 = 2.0e-2      // unit-gravity vector variance
+    pub accel_min_g: f64 = 0.65
+    pub accel_max_g: f64 = 1.35
+    pub max_bias_rad_s: f64 = 0.30
+    pub max_dt_s: f64 = 0.05
+    pub max_cov_diag: f64 = 100.0
+    pub max_consecutive_faults: u64 = 5
+}
+
+/// Stateful 6-state attitude ESKF (zero heap allocation, intentionally non-`Copy` at ~392 bytes).
+@derive(Eq)
+pub struct AttitudeEkf {
+    pub config: EkfConfig = EkfConfig {}
+    pub orientation: bloodflight.core.types.Quaternion = bloodflight.core.types.Quaternion.IDENTITY
+    pub gyro_bias: bloodflight.core.types.Vec3 = bloodflight.core.types.Vec3.ZERO
+    cov: [f64; 36] = [0.0; 36]
+    pub last_ts: bloodflight.core.types.Timestamp = bloodflight.core.types.Timestamp.ZERO
+    pub initialized: bool = false
+    pub consecutive_faults: u64 = 0
+    pub health: EstimatorHealth = .Uninitialized
+}
+
+priv fn ekf_idx(r: u64, c: u64) -> u64 { r * 6 + c }
+
+priv fn init_cov_diag(att_var: f64, bias_var: f64) -> [f64; 36] {
+    let p: [f64; 36] = [0.0; 36]
+    p[ekf_idx(0, 0)] = att_var
+    p[ekf_idx(1, 1)] = att_var
+    p[ekf_idx(2, 2)] = att_var
+    p[ekf_idx(3, 3)] = bias_var
+    p[ekf_idx(4, 4)] = bias_var
+    p[ekf_idx(5, 5)] = bias_var
+    p
+}
+
+/// Construct a validated `AttitudeEkf`.
+pub fn AttitudeEkf.new(cfg: EkfConfig) -> AttitudeEkf fails { EstimatorError } {
+    if !std.f64.is_finite(cfg.gyro_noise_var) || cfg.gyro_noise_var <= 0.0
+        || !std.f64.is_finite(cfg.gyro_bias_walk_var) || cfg.gyro_bias_walk_var <= 0.0
+        || !std.f64.is_finite(cfg.accel_meas_var) || cfg.accel_meas_var <= 0.0
+        || !std.f64.is_finite(cfg.accel_min_g) || !std.f64.is_finite(cfg.accel_max_g)
+        || cfg.accel_min_g <= 0.0 || cfg.accel_max_g <= cfg.accel_min_g
+        || !std.f64.is_finite(cfg.max_bias_rad_s) || cfg.max_bias_rad_s <= 0.0
+        || !std.f64.is_finite(cfg.max_dt_s) || cfg.max_dt_s <= 0.0
+        || !std.f64.is_finite(cfg.max_cov_diag) || cfg.max_cov_diag <= 0.0
+        || cfg.max_consecutive_faults == 0
+    {
+        fail .InvalidConfig
+    }
+    AttitudeEkf {
+        config: cfg,
+        cov: init_cov_diag(0.1, 0.01),
+    }
+}
+
+/// Initialize roll and pitch from a stationary accelerometer sample (yaw = 0).
+pub fn AttitudeEkf.init_from_accel(
+    mut ekf: AttitudeEkf,
+    sample: bloodflight.core.messaging.ImuSample,
+) -> AttitudeEstimate fails { EstimatorError } {
+    if !sample.is_usable() {
+        ekf.consecutive_faults += 1
+        ekf.health = .Faulted
+        fail .InvalidSample
+    }
+    let down = sample.acceleration.m_per_s2.neg().try_normalize_min(1.0) catch {
+        _ => {
+            ekf.consecutive_faults += 1
+            ekf.health = .Faulted
+            fail .InvalidSample
+        }
+    }
+    let roll = std.f64.atan2(down.y, down.z)
+    let pitch = std.f64.atan2(-down.x, std.f64.sqrt(down.y * down.y + down.z * down.z))
+    let q = quaternion_from_euler(roll, pitch, 0.0) catch {
+        _ => {
+            ekf.health = .Faulted
+            fail .Diverged
+        }
+    }
+    ekf.orientation = q
+    ekf.gyro_bias = bloodflight.core.types.Vec3.ZERO
+    ekf.cov = init_cov_diag(0.1, 0.01)
+    ekf.last_ts = sample.header.timestamp
+    ekf.initialized = true
+    ekf.consecutive_faults = 0
+    ekf.health = .Healthy
+    AttitudeEstimate {
+        orientation: q,
+        body_rate: sample.angular_velocity,
+        timestamp: sample.header.timestamp,
+        health: .Healthy,
+        accel_innovation_rad: 0.0,
+        consecutive_faults: 0,
+    }
+}
+
+priv fn skew_row(v: bloodflight.core.types.Vec3) -> bloodflight.core.math.Matrix3 {
+    // [v]×
+    bloodflight.core.math.Matrix3 {
+        m00: 0.0, m01: -v.z, m02: v.y,
+        m10: v.z, m11: 0.0, m12: -v.x,
+        m20: -v.y, m21: v.x, m22: 0.0,
+    }
+}
+
+priv fn sym_and_check_cov(mut p: [f64; 36], max_diag: f64) -> bool {
+    for r in 0..6 {
+        let diag = p[ekf_idx(r, r)]
+        if !std.f64.is_finite(diag) || diag < 0.0 || diag > max_diag {
+            return false
+        }
+        for c in (r + 1)..6 {
+            let avg = 0.5 * (p[ekf_idx(r, c)] + p[ekf_idx(c, r)])
+            if !std.f64.is_finite(avg) { return false }
+            p[ekf_idx(r, c)] = avg
+            p[ekf_idx(c, r)] = avg
+        }
+    }
+    true
+}
+
+priv fn clamp_bias(v: bloodflight.core.types.Vec3, lim: f64) -> bloodflight.core.types.Vec3 {
+    let x = if v.x < -lim { -lim } else if v.x > lim { lim } else { v.x }
+    let y = if v.y < -lim { -lim } else if v.y > lim { lim } else { v.y }
+    let z = if v.z < -lim { -lim } else if v.z > lim { lim } else { v.z }
+    bloodflight.core.types.Vec3 { x, y, z }
+}
+
+/// Predict and (when within gravity window) update the 6-state ESKF with one IMU sample.
+pub fn AttitudeEkf.update(
+    mut ekf: AttitudeEkf,
+    sample: bloodflight.core.messaging.ImuSample,
+    dt_s: f64,
+) -> AttitudeEstimate fails { EstimatorError } {
+    if !sample.is_usable() {
+        ekf.consecutive_faults += 1
+        if ekf.consecutive_faults >= ekf.config.max_consecutive_faults { ekf.health = .Faulted }
+        fail .InvalidSample
+    }
+    if !std.f64.is_finite(dt_s) || dt_s <= 0.0 || dt_s > ekf.config.max_dt_s {
+        ekf.consecutive_faults += 1
+        if ekf.consecutive_faults >= ekf.config.max_consecutive_faults { ekf.health = .Faulted }
+        fail .InvalidDt
+    }
+    if !ekf.initialized {
+        return ekf.init_from_accel(sample)?
+    }
+
+    // 1. Nominal propagation with bias-corrected gyro rate
+    let omega = sample.angular_velocity.rad_per_sec.sub(ekf.gyro_bias)
+    let w_norm = omega.norm()
+    let next_q = if w_norm > 1.0e-12 {
+        let dq = bloodflight.core.types.Quaternion.from_axis_angle(omega, w_norm * dt_s) catch {
+            _ => { ekf.health = .Faulted; fail .Diverged }
+        }
+        ekf.orientation.mul(dq).try_normalize() catch {
+            _ => { ekf.health = .Faulted; fail .Diverged }
+        }
+    } else {
+        ekf.orientation
+    }
+
+    // 2. Covariance prediction P = F P Fᵀ + Q
+    //    F = [ I - [omega]× dt,  -I dt ]
+    //        [ 0,                 I    ]
+    let f_mat: [f64; 36] = [0.0; 36]
+    for i in 0..6 { f_mat[ekf_idx(i, i)] = 1.0 }
+    let sk = skew_row(omega.scale(dt_s))
+    f_mat[ekf_idx(0, 1)] = -sk.m01
+    f_mat[ekf_idx(0, 2)] = -sk.m02
+    f_mat[ekf_idx(1, 0)] = -sk.m10
+    f_mat[ekf_idx(1, 2)] = -sk.m12
+    f_mat[ekf_idx(2, 0)] = -sk.m20
+    f_mat[ekf_idx(2, 1)] = -sk.m21
+    f_mat[ekf_idx(0, 3)] = -dt_s
+    f_mat[ekf_idx(1, 4)] = -dt_s
+    f_mat[ekf_idx(2, 5)] = -dt_s
+
+    let fp: [f64; 36] = [0.0; 36]
+    for r in 0..6 {
+        for c in 0..6 {
+            let s = 0.0
+            for k in 0..6 {
+                s += f_mat[ekf_idx(r, k)] * ekf.cov[ekf_idx(k, c)]
+            }
+            fp[ekf_idx(r, c)] = s
+        }
+    }
+    let p_pred: [f64; 36] = [0.0; 36]
+    for r in 0..6 {
+        for c in 0..6 {
+            let s = 0.0
+            for k in 0..6 {
+                s += fp[ekf_idx(r, k)] * f_mat[ekf_idx(c, k)]
+            }
+            p_pred[ekf_idx(r, c)] = s
+        }
+    }
+    let q_att = ekf.config.gyro_noise_var * dt_s
+    let q_bias = ekf.config.gyro_bias_walk_var * dt_s
+    p_pred[ekf_idx(0, 0)] += q_att
+    p_pred[ekf_idx(1, 1)] += q_att
+    p_pred[ekf_idx(2, 2)] += q_att
+    p_pred[ekf_idx(3, 3)] += q_bias
+    p_pred[ekf_idx(4, 4)] += q_bias
+    p_pred[ekf_idx(5, 5)] += q_bias
+
+    if !sym_and_check_cov(mut p_pred, ekf.config.max_cov_diag) {
+        ekf.health = .Faulted
+        fail .Diverged
+    }
+
+    // 3. Accelerometer gravity measurement update (gated)
+    let g_mag = sample.acceleration.magnitude() / bloodflight.core.types.GRAVITY_M_S2
+    let accel_ok = std.f64.is_finite(g_mag)
+        && g_mag >= ekf.config.accel_min_g
+        && g_mag <= ekf.config.accel_max_g
+
+    let innov_norm = 0.0
+    if accel_ok {
+        let meas_down = sample.acceleration.m_per_s2.neg().try_normalize() catch {
+            _ => { ekf.health = .Faulted; fail .Diverged }
+        }
+        let est_down = next_q.try_inverse_rotate_vec3(bloodflight.core.types.Vec3.UNIT_Z) catch {
+            _ => { ekf.health = .Faulted; fail .Diverged }
+        }
+        // Residual y = meas_down - est_down; Jacobian wrt dtheta is H_att = [est_down]×
+        // Because delta(R_bw * g) = -[est_down]× * dtheta -> check sign:
+        // R_bw_new = (I - [dtheta]×) R_bw => d(R_bw g) = -[dtheta]× est_down = +[est_down]× dtheta.
+        let y = meas_down.sub(est_down)
+        innov_norm = y.norm()
+        let h_att = skew_row(est_down)
+        let h: [f64; 18] = [
+            h_att.m00, h_att.m01, h_att.m02, 0.0, 0.0, 0.0,
+            h_att.m10, h_att.m11, h_att.m12, 0.0, 0.0, 0.0,
+            h_att.m20, h_att.m21, h_att.m22, 0.0, 0.0, 0.0,
+        ]
+
+        // P Hᵀ (6×3)
+        let pht: [f64; 18] = [0.0; 18]
+        for r in 0..6 {
+            for c in 0..3 {
+                let s = 0.0
+                for k in 0..3 {
+                    s += p_pred[ekf_idx(r, k)] * h[c * 6 + k]
+                }
+                pht[r * 3 + c] = s
+            }
+        }
+
+        // S = H P Hᵀ + R (3×3)
+        let r_var = ekf.config.accel_meas_var
+        let s_mat = bloodflight.core.math.Matrix3 {
+            m00: h[0] * pht[0] + h[1] * pht[3] + h[2] * pht[6] + r_var,
+            m01: h[0] * pht[1] + h[1] * pht[4] + h[2] * pht[7],
+            m02: h[0] * pht[2] + h[1] * pht[5] + h[2] * pht[8],
+            m10: h[6] * pht[0] + h[7] * pht[3] + h[8] * pht[6],
+            m11: h[6] * pht[1] + h[7] * pht[4] + h[8] * pht[7] + r_var,
+            m12: h[6] * pht[2] + h[7] * pht[5] + h[8] * pht[8],
+            m20: h[12] * pht[0] + h[13] * pht[3] + h[14] * pht[6],
+            m21: h[12] * pht[1] + h[13] * pht[4] + h[14] * pht[7],
+            m22: h[12] * pht[2] + h[13] * pht[5] + h[14] * pht[8] + r_var,
+        }
+        let s_inv = s_mat.try_inverse(1.0e-12) catch {
+            _ => { ekf.health = .Faulted; fail .Diverged }
+        }
+
+        // Kalman gain K = (P Hᵀ) S⁻¹ (6×3)
+        let k_gain: [f64; 18] = [0.0; 18]
+        for r in 0..6 {
+            let p0 = pht[r * 3]
+            let p1 = pht[r * 3 + 1]
+            let p2 = pht[r * 3 + 2]
+            k_gain[r * 3]     = p0 * s_inv.m00 + p1 * s_inv.m10 + p2 * s_inv.m20
+            k_gain[r * 3 + 1] = p0 * s_inv.m01 + p1 * s_inv.m11 + p2 * s_inv.m21
+            k_gain[r * 3 + 2] = p0 * s_inv.m02 + p1 * s_inv.m12 + p2 * s_inv.m22
+        }
+
+        // dx = K * y
+        let dx0 = k_gain[0] * y.x + k_gain[1] * y.y + k_gain[2] * y.z
+        let dx1 = k_gain[3] * y.x + k_gain[4] * y.y + k_gain[5] * y.z
+        let dx2 = k_gain[6] * y.x + k_gain[7] * y.y + k_gain[8] * y.z
+        let dx3 = k_gain[9] * y.x + k_gain[10] * y.y + k_gain[11] * y.z
+        let dx4 = k_gain[12] * y.x + k_gain[13] * y.y + k_gain[14] * y.z
+        let dx5 = k_gain[15] * y.x + k_gain[16] * y.y + k_gain[17] * y.z
+
+        // Inject attitude error into quaternion and bias error into gyro_bias
+        let dtheta = bloodflight.core.types.Vec3.new(dx0, dx1, dx2)
+        let dt_norm = dtheta.norm()
+        if dt_norm > 1.0e-12 {
+            let dq_err = bloodflight.core.types.Quaternion.from_axis_angle(dtheta, dt_norm) catch {
+                _ => { ekf.health = .Faulted; fail .Diverged }
+            }
+            next_q = next_q.mul(dq_err).try_normalize() catch {
+                _ => { ekf.health = .Faulted; fail .Diverged }
+            }
+        }
+        ekf.gyro_bias = clamp_bias(
+            ekf.gyro_bias.add(bloodflight.core.types.Vec3.new(dx3, dx4, dx5)),
+            ekf.config.max_bias_rad_s,
+        )
+
+        // Covariance update P = P_pred - K (H P_pred)  (symmetry-enforced)
+        let hp: [f64; 18] = [0.0; 18]
+        for r in 0..3 {
+            for c in 0..6 {
+                let s = 0.0
+                for k in 0..3 {
+                    s += h[r * 6 + k] * p_pred[ekf_idx(k, c)]
+                }
+                hp[r * 6 + c] = s
+            }
+        }
+        for r in 0..6 {
+            for c in 0..6 {
+                let corr = k_gain[r * 3] * hp[c]
+                    + k_gain[r * 3 + 1] * hp[6 + c]
+                    + k_gain[r * 3 + 2] * hp[12 + c]
+                p_pred[ekf_idx(r, c)] -= corr
+            }
+        }
+        // Clamp tiny negative diagonal rounding error before strict PSD check
+        for i in 0..6 {
+            if p_pred[ekf_idx(i, i)] < 0.0 && p_pred[ekf_idx(i, i)] > -1.0e-12 {
+                p_pred[ekf_idx(i, i)] = 0.0
+            }
+        }
+        if !sym_and_check_cov(mut p_pred, ekf.config.max_cov_diag) {
+            ekf.health = .Faulted
+            fail .Diverged
+        }
+    }
+
+    let canon_q = next_q.canonicalize()
+    if !canon_q.is_finite() {
+        ekf.health = .Faulted
+        fail .Diverged
+    }
+    ekf.orientation = canon_q
+    ekf.cov = p_pred
+    ekf.last_ts = sample.header.timestamp
+    ekf.consecutive_faults = 0
+    ekf.health = if accel_ok { .Healthy } else { .DegradedAccelRejected }
+
+    AttitudeEstimate {
+        orientation: canon_q,
+        body_rate: bloodflight.core.types.AngularVelocity {
+            rad_per_sec: sample.angular_velocity.rad_per_sec.sub(ekf.gyro_bias),
+        },
+        timestamp: sample.header.timestamp,
+        health: ekf.health,
+        accel_innovation_rad: innov_norm,
+        consecutive_faults: 0,
+    }
+}

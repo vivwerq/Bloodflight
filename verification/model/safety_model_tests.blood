@@ -1,0 +1,178 @@
+/// Exhaustive reachable-state model checker for `bloodflight.safety.SafetySupervisor`.
+/// Pure Blood (`caps: []`, zero external deps): explores ALL reachable `(ArmingState, FailsafeReason)`
+/// pairs under all 256 boolean combinations of `HealthSnapshot` plus invalid motor outputs.
+namespace bloodflight.verification.model
+
+priv fn state_code(s: bloodflight.safety.ArmingState) -> u64 {
+    match s {
+        .Disarmed => 0
+        .PreArmCheck => 1
+        .Armed => 2
+        .FaultLocked => 3
+    }
+}
+
+priv fn reason_code(r: bloodflight.safety.FailsafeReason) -> u64 {
+    match r {
+        .None => 0
+        .NotArmed => 1
+        .KillSwitch => 2
+        .SensorFault => 3
+        .SensorStale => 4
+        .EstimatorFault => 5
+        .RcLinkLost => 6
+        .WatchdogExpired => 7
+        .ManualDisarm => 8
+        .InvalidMotorOutput => 9
+    }
+}
+
+priv fn decode_state(c: u64) -> bloodflight.safety.ArmingState {
+    match c {
+        0 => .Disarmed
+        1 => .PreArmCheck
+        2 => .Armed
+        _ => .FaultLocked
+    }
+}
+
+priv fn decode_reason(c: u64) -> bloodflight.safety.FailsafeReason {
+    match c {
+        0 => .None
+        1 => .NotArmed
+        2 => .KillSwitch
+        3 => .SensorFault
+        4 => .SensorStale
+        5 => .EstimatorFault
+        6 => .RcLinkLost
+        7 => .WatchdogExpired
+        8 => .ManualDisarm
+        _ => .InvalidMotorOutput
+    }
+}
+
+priv fn health_from_mask(mask: u64) -> bloodflight.safety.HealthSnapshot {
+    bloodflight.safety.HealthSnapshot {
+        imu_valid: (mask & 1) != 0,
+        imu_fresh: (mask & 2) != 0,
+        estimator_healthy: (mask & 4) != 0,
+        rc_fresh: (mask & 8) != 0,
+        watchdog_ok: (mask & 16) != 0,
+        kill_switch: (mask & 32) != 0,
+        arm_requested: (mask & 64) != 0,
+        throttle_low: (mask & 128) != 0,
+    }
+}
+
+test "exhaustive BFS proves all safety supervisor invariants over all 256 health inputs" {
+    // 4 arming states × 10 failsafe reasons = 40 discrete abstract states
+    let visited: [bool; 40] = [false; 40]
+    let queue: [u64; 40] = [0; 40]
+    let q_head: u64 = 0
+    let q_tail: u64 = 0
+
+    let init = bloodflight.safety.SafetySupervisor {}
+    let start_id = state_code(init.state) * 10 + reason_code(init.latched_reason)
+    visited[start_id] = true
+    queue[q_tail] = start_id
+    q_tail += 1
+
+    let good_cmd = bloodflight.control.DesiredMotorCommands { motors: [0.4; 4], saturated: false }
+    let bad_nan_cmd = bloodflight.control.DesiredMotorCommands { motors: [0.4, std.f64.NAN, 0.4, 0.4], saturated: false }
+    let bad_hi_cmd = bloodflight.control.DesiredMotorCommands { motors: [0.4, 0.4, 1.01, 0.4], saturated: false }
+    let bad_lo_cmd = bloodflight.control.DesiredMotorCommands { motors: [-0.01, 0.4, 0.4, 0.4], saturated: false }
+
+    let transitions: u64 = 0
+    while q_head < q_tail {
+        let cur_id = queue[q_head]
+        q_head += 1
+        let cur_state = decode_state(cur_id / 10)
+        let cur_reason = decode_reason(cur_id % 10)
+
+        // Invariant 1: Output permission holds IFF Armed AND reason == None AND motors finite in [0,1].
+        let base_sup = bloodflight.safety.SafetySupervisor {
+            state: cur_state,
+            latched_reason: cur_reason,
+        }
+        let g_good = base_sup.gate_outputs(good_cmd)
+        let expect_open = (cur_state is .Armed) && (cur_reason is .None)
+        assert g_good.inhibited == !expect_open
+        if g_good.inhibited {
+            for m in 0..4 { assert g_good.motors[m] == 0.0 }
+        }
+
+        // Invariant 2: Any invalid motor command ALWAYS inhibits to all zeros and locks Armed -> FaultLocked.
+        for bad in [bad_nan_cmd, bad_hi_cmd, bad_lo_cmd] {
+            let s_bad = bloodflight.safety.SafetySupervisor {
+                state: cur_state,
+                latched_reason: cur_reason,
+            }
+            let out_bad = s_bad.gate_outputs(bad)
+            assert out_bad.inhibited
+            for m in 0..4 { assert out_bad.motors[m] == 0.0 }
+            if cur_state is .Armed {
+                assert s_bad.state is .FaultLocked
+                let bid = state_code(s_bad.state) * 10 + reason_code(s_bad.latched_reason)
+                if !visited[bid] {
+                    visited[bid] = true
+                    queue[q_tail] = bid
+                    q_tail += 1
+                }
+            }
+        }
+
+        // Invariant 3: Check EVERY combination of the 8 boolean health inputs (256 vectors).
+        for mask in 0..256 {
+            let h = health_from_mask(mask)
+            let s_next = bloodflight.safety.SafetySupervisor {
+                state: cur_state,
+                latched_reason: cur_reason,
+            }
+            s_next.step(h)
+            transitions += 1
+
+            let fault = bloodflight.safety.detect_failsafe(h)
+
+            // Active fault or kill switch must ALWAYS land in FaultLocked with inhibited zero output.
+            if h.kill_switch || !(fault is .None) {
+                assert s_next.state is .FaultLocked
+                let out_f = s_next.gate_outputs(good_cmd)
+                assert out_f.inhibited
+                for m in 0..4 { assert out_f.motors[m] == 0.0 }
+            }
+
+            // FaultLocked must NEVER transition directly to Armed or PreArmCheck in one step,
+            // and must NEVER leave FaultLocked while arm_requested stays true.
+            if cur_state is .FaultLocked {
+                assert !(s_next.state is .Armed)
+                assert !(s_next.state is .PreArmCheck)
+                if h.arm_requested {
+                    assert s_next.state is .FaultLocked
+                }
+            }
+
+            // Disarmed must NEVER jump straight to Armed without passing through PreArmCheck.
+            if cur_state is .Disarmed {
+                assert !(s_next.state is .Armed)
+            }
+
+            // Armed is only allowed when pre_arm invariants held (except throttle_low can rise in flight).
+            if s_next.state is .Armed {
+                assert fault is .None
+                assert h.arm_requested
+                assert !h.kill_switch
+            }
+
+            let nid = state_code(s_next.state) * 10 + reason_code(s_next.latched_reason)
+            if !visited[nid] {
+                visited[nid] = true
+                queue[q_tail] = nid
+                q_tail += 1
+            }
+        }
+    }
+
+    // Confirm we actually explored transitions across multiple reachable states
+    assert q_tail >= 10
+    assert transitions >= 2560
+}

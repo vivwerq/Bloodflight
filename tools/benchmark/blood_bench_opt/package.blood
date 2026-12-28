@@ -1,0 +1,12 @@
+/// Optimized Bloodflight host benchmark (`x86-64-v3`, `-O3`):
+/// - Fast-path overflow/NaN-safe normalization (no `fabs`/`max`/4-branch `is_finite` in normal range)
+/// - `q_rot_unit` avoiding redundant second normalization when caller already normalized `q`
+/// - `wrapping_add(1) & 31` eliminating overflow-trap check in ring buffer index wrap
+/// - Separate `f32` sweep matching typical embedded flight-controller inner loops (Betaflight/PX4)
+Package {
+    name: "bloodflight_bench_opt"
+    version: "0.1.0"
+    entry: "bloodflight_bench_opt.main"
+    toolchain: "0.0.25"
+    caps: [.Stdio]
+}

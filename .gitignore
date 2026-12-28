@@ -1,0 +1,57 @@
+# Blood build artifacts and caches
+.blood/
+target/
+build/
+out/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.elf
+*.bin
+*.hex
+*.map
+*.ll
+*.bc
+*.s
+*.wasm
+*.profdata
+*.dSYM/
+blood0
+
+# Python caches and environments
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mplconfig/
+
+# IDE and OS files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+*.orig
+*.rej
+
+# Logs, traces, and local telemetry dumps
+*.log
+*.jsonl
+*.ulg
+*.csv.tmp
+logs/
+
+# Local environment and secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Temporary scratch files
+tmp/

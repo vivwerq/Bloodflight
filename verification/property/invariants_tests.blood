@@ -1,0 +1,31 @@
+/// BF-001 property-based verification tests driven by Blood's deterministic `std.Tape`.
+namespace bloodflight.verification.property
+
+test "property: quaternion and matrix3 rotations agree for arbitrary axes and angles" (seed: u64, mut random: std.Tape) {
+    let ax = (random.pick(2001).to_f64() - 1000.0) / 250.0
+    let ay = (random.pick(2001).to_f64() - 1000.0) / 250.0
+    let az = (random.pick(2001).to_f64() - 1000.0) / 250.0
+    let axis = bloodflight.core.types.Vec3.new(ax, ay, az)
+    if axis.norm() < 1.0e-6 { return }
+
+    let angle = (random.pick(6283).to_f64() - 3141.0) / 1000.0
+    let vx = (random.pick(2001).to_f64() - 1000.0) / 100.0
+    let vy = (random.pick(2001).to_f64() - 1000.0) / 100.0
+    let vz = (random.pick(2001).to_f64() - 1000.0) / 100.0
+    let v = bloodflight.core.types.Vec3.new(vx, vy, vz)
+
+    let q = bloodflight.core.types.Quaternion.from_axis_angle(axis, angle)?
+    let m = bloodflight.core.math.Matrix3.from_quaternion(q)?
+    assert m.is_orthonormal(1.0e-10)
+
+    let rq = q.try_rotate_vec3(v)?
+    let rm = m.mul_vec3(v)
+    assert rq.approx_eq(rm, 1.0e-10)
+
+    // Rotation preserves Euclidean norm
+    assert (rq.norm() - v.norm()).abs() <= 1.0e-10
+
+    // Round-trip inverse rotation restores v
+    let v_back = q.try_inverse_rotate_vec3(rq)?
+    assert v_back.approx_eq(v, 1.0e-10)
+}

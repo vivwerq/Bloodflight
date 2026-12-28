@@ -1,0 +1,584 @@
+/// Optimized host microbenchmark (Blood 0.0.25, -O3, x86-64-v3).
+/// Measures 5 trials and reports median/min/max ns/op for both f64 and f32 workloads.
+namespace bloodflight_bench_opt
+
+const GRAVITY: f64 = 9.806_65
+const GRAVITY_F32: f32 = 9.806_65
+
+@derive(Copy)
+priv struct Vec3 { x: f64, y: f64, z: f64 }
+
+@derive(Copy)
+priv struct Quat { w: f64, x: f64, y: f64, z: f64 }
+
+@derive(Copy)
+priv struct Mat3 { m: [f64; 9] }
+
+@derive(Copy)
+priv struct Vec3f { x: f32, y: f32, z: f32 }
+
+@derive(Copy)
+priv struct Quatf { w: f32, x: f32, y: f32, z: f32 }
+
+@derive(Copy)
+priv struct ImuSample {
+    seq: u64 = 0
+    ts: u64 = 0
+    validity: i32 = 0
+    gyro: [f64; 3] = [0.0; 3]
+    accel: [f64; 3] = [0.0; 3]
+    temp_c: f64 = 0.0
+}
+
+priv struct Ring32 {
+    slots: [ImuSample; 32] = [ImuSample {}; 32]
+    head: u64 = 0
+    tail: u64 = 0
+    count: u64 = 0
+}
+
+@inline
+priv fn fmax_pos(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+@inline
+priv fn v_cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+@inline
+priv fn v_norm_fast(v: Vec3) -> f64 {
+    let n2 = v.x * v.x + v.y * v.y + v.z * v.z
+    if n2 > 1.0e-200 && n2 < 1.0e200 {
+        return std.f64.sqrt(n2)
+    }
+    let m = fmax_pos(v.x.abs(), fmax_pos(v.y.abs(), v.z.abs()))
+    if m == 0.0 { return 0.0 }
+    let x = v.x / m
+    let y = v.y / m
+    let z = v.z / m
+    m * std.f64.sqrt(x * x + y * y + z * z)
+}
+
+@inline
+priv fn v_try_norm_fast(v: Vec3) -> Option<Vec3> {
+    let n2 = v.x * v.x + v.y * v.y + v.z * v.z
+    if n2 > 1.0e-200 && n2 < 1.0e200 {
+        let inv = 1.0 / std.f64.sqrt(n2)
+        return .Some(Vec3 { x: v.x * inv, y: v.y * inv, z: v.z * inv })
+    }
+    if !std.f64.is_finite(v.x) || !std.f64.is_finite(v.y) || !std.f64.is_finite(v.z) { return .None }
+    let m = fmax_pos(v.x.abs(), fmax_pos(v.y.abs(), v.z.abs()))
+    if m == 0.0 { return .None }
+    let x = v.x / m
+    let y = v.y / m
+    let z = v.z / m
+    let d = std.f64.sqrt(x * x + y * y + z * z)
+    if !std.f64.is_finite(d) || d == 0.0 { return .None }
+    let inv = 1.0 / d
+    .Some(Vec3 { x: x * inv, y: y * inv, z: z * inv })
+}
+
+@inline
+priv fn q_try_norm_fast(q: Quat) -> Option<Quat> {
+    let n2 = q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z
+    if n2 > 1.0e-200 && n2 < 1.0e200 {
+        let inv = 1.0 / std.f64.sqrt(n2)
+        return .Some(Quat { w: q.w * inv, x: q.x * inv, y: q.y * inv, z: q.z * inv })
+    }
+    if !std.f64.is_finite(q.w) || !std.f64.is_finite(q.x) || !std.f64.is_finite(q.y) || !std.f64.is_finite(q.z) {
+        return .None
+    }
+    let m = fmax_pos(fmax_pos(q.w.abs(), q.x.abs()), fmax_pos(q.y.abs(), q.z.abs()))
+    if m == 0.0 { return .None }
+    let sw = q.w / m
+    let sx = q.x / m
+    let sy = q.y / m
+    let sz = q.z / m
+    let d = std.f64.sqrt(sw * sw + sx * sx + sy * sy + sz * sz)
+    if !std.f64.is_finite(d) || d == 0.0 { return .None }
+    let inv = 1.0 / d
+    .Some(Quat { w: sw * inv, x: sx * inv, y: sy * inv, z: sz * inv })
+}
+
+@inline
+priv fn q_mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    }
+}
+
+/// Rotate `v` by an already-normalized unit quaternion `u` (zero redundant sqrt/div).
+@inline
+priv fn q_rot_unit(u: Quat, v: Vec3) -> Vec3 {
+    let tx = 2.0 * (u.y * v.z - u.z * v.y)
+    let ty = 2.0 * (u.z * v.x - u.x * v.z)
+    let tz = 2.0 * (u.x * v.y - u.y * v.x)
+    Vec3 {
+        x: v.x + u.w * tx + (u.y * tz - u.z * ty),
+        y: v.y + u.w * ty + (u.z * tx - u.x * tz),
+        z: v.z + u.w * tz + (u.x * ty - u.y * tx),
+    }
+}
+
+@inline
+priv fn q_inv_rot_unit_z(u: Quat) -> Vec3 {
+    // R_bw * (0, 0, 1) where q = (w, x, y, z): exact closed form, zero cross products.
+    Vec3 {
+        x: 2.0 * (u.x * u.z - u.w * u.y),
+        y: 2.0 * (u.y * u.z + u.w * u.x),
+        z: 1.0 - 2.0 * (u.x * u.x + u.y * u.y),
+    }
+}
+
+@inline
+priv fn q_canon(q: Quat) -> Quat {
+    let flip = q.w < 0.0
+        || (q.w == 0.0 && q.x < 0.0)
+        || (q.w == 0.0 && q.x == 0.0 && q.y < 0.0)
+        || (q.w == 0.0 && q.x == 0.0 && q.y == 0.0 && q.z < 0.0)
+    if flip { Quat { w: -q.w, x: -q.x, y: -q.y, z: -q.z } } else { q }
+}
+
+@inline
+priv fn q_from_axis_angle_fast(axis: Vec3, angle: f64) -> Option<Quat> {
+    let .Some(ua) = v_try_norm_fast(axis) else { return .None }
+    let half = angle * 0.5
+    let s = std.f64.sin(half)
+    let c = std.f64.cos(half)
+    q_try_norm_fast(Quat { w: c, x: ua.x * s, y: ua.y * s, z: ua.z * s })
+}
+
+@inline
+priv fn q_from_small_omega_dt(wx: f64, wy: f64, wz: f64, dt: f64) -> Quat {
+    // Exact axis-angle using half-angle sinc approximation when |omega*dt| is tiny,
+    // or full sin/cos when larger — zero duplicate norm!
+    let ax = wx * dt * 0.5
+    let ay = wy * dt * 0.5
+    let az = wz * dt * 0.5
+    let a2 = ax * ax + ay * ay + az * az
+    if a2 < 1.0e-4 {
+        let s = 1.0 - a2 * (1.0 / 6.0)
+        let c = 1.0 - a2 * 0.5
+        Quat { w: c, x: ax * s, y: ay * s, z: az * s }
+    } else {
+        let a = std.f64.sqrt(a2)
+        let s = std.f64.sin(a) / a
+        let c = std.f64.cos(a)
+        Quat { w: c, x: ax * s, y: ay * s, z: az * s }
+    }
+}
+
+@inline
+priv fn m_from_q(u: Quat) -> Mat3 {
+    let xx = u.x * u.x
+    let yy = u.y * u.y
+    let zz = u.z * u.z
+    let xy = u.x * u.y
+    let xz = u.x * u.z
+    let yz = u.y * u.z
+    let wx = u.w * u.x
+    let wy = u.w * u.y
+    let wz = u.w * u.z
+    Mat3 {
+        m: [
+            1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy),
+            2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx),
+            2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy),
+        ],
+    }
+}
+
+@inline
+priv fn m_mul(a: Mat3, b: Mat3) -> Mat3 {
+    let a00 = a.m[0]
+    let a01 = a.m[1]
+    let a02 = a.m[2]
+    let a10 = a.m[3]
+    let a11 = a.m[4]
+    let a12 = a.m[5]
+    let a20 = a.m[6]
+    let a21 = a.m[7]
+    let a22 = a.m[8]
+    let b00 = b.m[0]
+    let b01 = b.m[1]
+    let b02 = b.m[2]
+    let b10 = b.m[3]
+    let b11 = b.m[4]
+    let b12 = b.m[5]
+    let b20 = b.m[6]
+    let b21 = b.m[7]
+    let b22 = b.m[8]
+    Mat3 {
+        m: [
+            a00 * b00 + a01 * b10 + a02 * b20,
+            a00 * b01 + a01 * b11 + a02 * b21,
+            a00 * b02 + a01 * b12 + a02 * b22,
+            a10 * b00 + a11 * b10 + a12 * b20,
+            a10 * b01 + a11 * b11 + a12 * b21,
+            a10 * b02 + a11 * b12 + a12 * b22,
+            a20 * b00 + a21 * b10 + a22 * b20,
+            a20 * b01 + a21 * b11 + a22 * b21,
+            a20 * b02 + a21 * b12 + a22 * b22,
+        ],
+    }
+}
+
+@inline
+priv fn clamp_sym(x: f64, lim: f64) -> f64 { if x < -lim { -lim } else if x > lim { lim } else { x } }
+@inline
+priv fn clamp_unit(x: f64) -> f64 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+@inline
+priv fn fmin2(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+@inline
+priv fn fmax2(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+@inline
+priv fn clamp_sym_f32(x: f32, lim: f32) -> f32 { if x < -lim { -lim } else if x > lim { lim } else { x } }
+@inline
+priv fn clamp_unit_f32(x: f32) -> f32 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+@inline
+priv fn fmin2_f32(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline
+priv fn fmax2_f32(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+@inline
+priv fn q_try_norm_f32(q: Quatf) -> Option<Quatf> {
+    let n2: f32 = q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z
+    if n2 > 1.0e-30 && n2 < 1.0e30 {
+        let inv: f32 = 1.0 / std.f32.sqrt(n2)
+        return .Some(Quatf { w: q.w * inv, x: q.x * inv, y: q.y * inv, z: q.z * inv })
+    }
+    .None
+}
+
+@inline
+priv fn q_mul_f32(a: Quatf, b: Quatf) -> Quatf {
+    Quatf {
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    }
+}
+
+priv fn sort5(mut arr: [f64; 5]) {
+    for i in 0..5 {
+        for j in (i + 1)..5 {
+            if arr[j] < arr[i] {
+                let tmp = arr[i]
+                arr[i] = arr[j]
+                arr[j] = tmp
+            }
+        }
+    }
+}
+
+priv fn emit_row(name: str, iters: u64, mut samples: [f64; 5], chk: f64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    sort5(mut samples)
+    let line = "BloodOpt,$name,$iters,${samples[2]},${samples[0]},${samples[4]},$chk\n"
+    std.sys.Stdio.write_out(line)?
+}
+
+priv fn bench_vec3(iters: u64) -> (f64, f64) {
+    let a = Vec3 { x: 1.2, y: -3.4, z: 5.6 }
+    let b = Vec3 { x: -0.7, y: 2.1, z: 4.3 }
+    let acc = 0.0
+    let t0 = std.perf.now_ns()
+    for _ in 0..iters {
+        if v_try_norm_fast(v_cross(a, b)) is .Some(u) { acc += u.x }
+        a.x += 1.0e-9
+    }
+    let dt = (std.perf.now_ns() - t0).to_f64()
+    (dt / iters.to_f64(), std.f64.black_box(acc))
+}
+
+priv fn bench_quat_unit(iters: u64) -> (f64, f64) {
+    let q = Quat { w: 0.923_879_532_5, x: 0.2, y: -0.15, z: 0.289_9 }
+    let dq = Quat { w: 0.999_998, x: 0.001, y: -0.001, z: 0.001 }
+    let v = Vec3 { x: 1.0, y: -2.0, z: 3.0 }
+    let acc = 0.0
+    let t0 = std.perf.now_ns()
+    for _ in 0..iters {
+        if q_try_norm_fast(q_mul(q, dq)) is .Some(qn) {
+            q = qn
+            acc += q_rot_unit(q, v).z
+        }
+    }
+    let dt = (std.perf.now_ns() - t0).to_f64()
+    (dt / iters.to_f64(), std.f64.black_box(acc))
+}
+
+priv fn bench_mat3(iters: u64) -> (f64, f64) {
+    let qm = q_try_norm_fast(Quat { w: 0.923_879_532_5, x: 0.2, y: -0.15, z: 0.289_9 }) ?? Quat { w: 1.0, x: 0.0, y: 0.0, z: 0.0 }
+    let acc_m = m_from_q(qm)
+    let bm = m_from_q(Quat { w: 0.999_998, x: 0.001, y: -0.001, z: 0.001 })
+    let t0 = std.perf.now_ns()
+    for _ in 0..iters { acc_m = m_mul(acc_m, bm) }
+    let dt = (std.perf.now_ns() - t0).to_f64()
+    (dt / iters.to_f64(), std.f64.black_box(acc_m.m[0] + acc_m.m[4] + acc_m.m[8]))
+}
+
+priv fn bench_ring(iters: u64) -> (f64, f64) {
+    let rb = Ring32 {}
+    let s = ImuSample { seq: 1, ts: 1000, validity: 1, gyro: [0.1, 0.2, 0.3], accel: [0.0, 0.0, -GRAVITY], temp_c: 25.0 }
+    let sum: u64 = 0
+    let t0 = std.perf.now_ns()
+    for i in 0..iters {
+        s.seq = std.u64.black_box(i)
+        rb.slots[rb.tail & 31] = s
+        rb.tail = rb.tail.wrapping_add(1)
+        let out = rb.slots[rb.head & 31]
+        rb.head = rb.head.wrapping_add(1)
+        sum = sum.wrapping_add(std.u64.black_box(out.seq))
+    }
+    let dt = (std.perf.now_ns() - t0).to_f64()
+    (dt / iters.to_f64(), (sum & 0xffff).to_f64())
+}
+
+priv fn bench_tick_f64(iters: u64) -> (f64, f64) {
+    let gx_lut: [f64; 64] = [0.0; 64]
+    for k in 0..64 {
+        gx_lut[k] = 0.02 * std.f64.sin(k.to_f64() * 0.098_174_770_424_681_03)
+    }
+    let fq = Quat { w: 1.0, x: 0.0, y: 0.0, z: 0.0 }
+    let i_bias = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let i_r = 0.0
+    let i_p = 0.0
+    let i_y = 0.0
+    let prev_r = 0.0
+    let prev_p = 0.0
+    let prev_y = 0.0
+    let d_r = 0.0
+    let d_p = 0.0
+    let d_y = 0.0
+    let init = false
+    let dt = 0.001
+    let inv_dt = 1000.0
+    let d_alpha = (2.0 * std.f64.PI * 40.0 * dt) / (1.0 + 2.0 * std.f64.PI * 40.0 * dt)
+    let g_lo2 = (0.65 * GRAVITY) * (0.65 * GRAVITY)
+    let g_hi2 = (1.35 * GRAVITY) * (1.35 * GRAVITY)
+    let acc = 0.0
+    let t0 = std.perf.now_ns()
+    for i in 0..iters {
+        let gx = gx_lut[i & 63]
+        let gy = -0.01
+        let gz = 0.005
+        let ax = 0.15
+        let ay = -0.1
+        let az = -GRAVITY
+        let an2 = ax * ax + ay * ay + az * az
+        let cx = i_bias.x
+        let cy = i_bias.y
+        let cz = i_bias.z
+        if an2 >= g_lo2 && an2 <= g_hi2 {
+            let inv_a = 1.0 / std.f64.sqrt(an2)
+            let mdx = -ax * inv_a
+            let mdy = -ay * inv_a
+            let mdz = -az * inv_a
+            let ed = q_inv_rot_unit_z(fq)
+            let ex = mdy * ed.z - mdz * ed.y
+            let ey = mdz * ed.x - mdx * ed.z
+            let ez = mdx * ed.y - mdy * ed.x
+            i_bias.x = clamp_sym(i_bias.x + ex * 0.000_05, 0.25)
+            i_bias.y = clamp_sym(i_bias.y + ey * 0.000_05, 0.25)
+            i_bias.z = clamp_sym(i_bias.z + ez * 0.000_05, 0.25)
+            cx = ex * 1.5 + i_bias.x
+            cy = ey * 1.5 + i_bias.y
+            cz = ez * 1.5 + i_bias.z
+        }
+        let dq = q_from_small_omega_dt(gx + cx, gy + cy, gz + cz, dt)
+        if q_try_norm_fast(q_mul(fq, dq)) is .Some(nq) {
+            fq = if nq.w < 0.0 { Quat { w: -nq.w, x: -nq.x, y: -nq.y, z: -nq.z } } else { nq }
+        }
+        let sp_r = clamp_sym(-11.0 * fq.x, 5.0)
+        let sp_p = clamp_sym(-11.0 * fq.y, 5.0)
+        let sp_y = clamp_sym(-6.0 * fq.z, 3.5)
+        let er = sp_r - gx
+        let ep = sp_p - gy
+        let ey = sp_y - gz
+        let dr = if init { -(gx - prev_r) * inv_dt } else { 0.0 }
+        let dp = if init { -(gy - prev_p) * inv_dt } else { 0.0 }
+        let dy = if init { -(gz - prev_y) * inv_dt } else { 0.0 }
+        d_r = if init { d_r + d_alpha * (dr - d_r) } else { dr }
+        d_p = if init { d_p + d_alpha * (dp - d_p) } else { dp }
+        d_y = if init { d_y + d_alpha * (dy - d_y) } else { dy }
+        prev_r = gx
+        prev_p = gy
+        prev_y = gz
+        init = true
+        i_r = clamp_sym(i_r + er * dt, 3.125)
+        i_p = clamp_sym(i_p + ep * dt, 3.125)
+        i_y = clamp_sym(i_y + ey * dt, 2.5)
+        let wr = clamp_sym(0.22 * er + 0.08 * i_r + 0.006 * d_r, 0.70)
+        let wp = clamp_sym(0.22 * ep + 0.08 * i_p + 0.006 * d_p, 0.70)
+        let wy = clamp_sym(0.35 * ey + 0.10 * i_y, 0.50)
+        let t = 0.4
+        let o0 = -wr + wp + wy
+        let o1 = wr - wp + wy
+        let o2 = wr + wp - wy
+        let o3 = -wr - wp - wy
+        let mn = fmin2(fmin2(o0, o1), fmin2(o2, o3))
+        let mx = fmax2(fmax2(o0, o1), fmax2(o2, o3))
+        let span = mx - mn
+        let sc = if span > 1.0 { 1.0 / span } else { 1.0 }
+        acc += clamp_unit(t + o0 * sc) + clamp_unit(t + o1 * sc) + clamp_unit(t + o2 * sc) + clamp_unit(t + o3 * sc)
+    }
+    let dt_ns = (std.perf.now_ns() - t0).to_f64()
+    (dt_ns / iters.to_f64(), std.f64.black_box(acc))
+}
+
+priv fn bench_tick_f32(iters: u64) -> (f64, f64) {
+    let gx_lut: [f32; 64] = [0.0; 64]
+    for k in 0..64 {
+        gx_lut[k] = (0.02 * std.f64.sin(k.to_f64() * 0.098_174_770_424_681_03)).to_f32()
+    }
+    let fq = Quatf { w: 1.0, x: 0.0, y: 0.0, z: 0.0 }
+    let ibx: f32 = 0.0
+    let iby: f32 = 0.0
+    let ibz: f32 = 0.0
+    let ir: f32 = 0.0
+    let ip: f32 = 0.0
+    let iy: f32 = 0.0
+    let pr: f32 = 0.0
+    let pp: f32 = 0.0
+    let py: f32 = 0.0
+    let dr_s: f32 = 0.0
+    let dp_s: f32 = 0.0
+    let dy_s: f32 = 0.0
+    let init = false
+    let dt: f32 = 0.001
+    let inv_dt: f32 = 1000.0
+    let d_alpha: f32 = 0.200_843_76
+    let g_lo2: f32 = (0.65 * GRAVITY_F32) * (0.65 * GRAVITY_F32)
+    let g_hi2: f32 = (1.35 * GRAVITY_F32) * (1.35 * GRAVITY_F32)
+    let acc: f32 = 0.0
+    let t0 = std.perf.now_ns()
+    for i in 0..iters {
+        let gx: f32 = gx_lut[i & 63]
+        let gy: f32 = -0.01
+        let gz: f32 = 0.005
+        let ax: f32 = 0.15
+        let ay: f32 = -0.1
+        let az: f32 = -GRAVITY_F32
+        let an2: f32 = ax * ax + ay * ay + az * az
+        let cx: f32 = ibx
+        let cy: f32 = iby
+        let cz: f32 = ibz
+        if an2 >= g_lo2 && an2 <= g_hi2 {
+            let inv_a: f32 = 1.0 / std.f32.sqrt(an2)
+            let mdx: f32 = -ax * inv_a
+            let mdy: f32 = -ay * inv_a
+            let mdz: f32 = -az * inv_a
+            let edx: f32 = 2.0 * (fq.x * fq.z - fq.w * fq.y)
+            let edy: f32 = 2.0 * (fq.y * fq.z + fq.w * fq.x)
+            let edz: f32 = 1.0 - 2.0 * (fq.x * fq.x + fq.y * fq.y)
+            let ex: f32 = mdy * edz - mdz * edy
+            let ey: f32 = mdz * edx - mdx * edz
+            let ez: f32 = mdx * edy - mdy * edx
+            ibx = clamp_sym_f32(ibx + ex * 0.000_05, 0.25)
+            iby = clamp_sym_f32(iby + ey * 0.000_05, 0.25)
+            ibz = clamp_sym_f32(ibz + ez * 0.000_05, 0.25)
+            cx = ex * 1.5 + ibx
+            cy = ey * 1.5 + iby
+            cz = ez * 1.5 + ibz
+        }
+        let hx: f32 = (gx + cx) * (dt * 0.5)
+        let hy: f32 = (gy + cy) * (dt * 0.5)
+        let hz: f32 = (gz + cz) * (dt * 0.5)
+        let a2: f32 = hx * hx + hy * hy + hz * hz
+        let dq = if a2 < 1.0e-4 {
+            let s: f32 = 1.0 - a2 * 0.166_666_67
+            let c: f32 = 1.0 - a2 * 0.5
+            Quatf { w: c, x: hx * s, y: hy * s, z: hz * s }
+        } else {
+            let ang: f32 = std.f32.sqrt(a2)
+            let s: f32 = std.f32.sin(ang) / ang
+            let c: f32 = std.f32.cos(ang)
+            Quatf { w: c, x: hx * s, y: hy * s, z: hz * s }
+        }
+        if q_try_norm_f32(q_mul_f32(fq, dq)) is .Some(nq) {
+            fq = if nq.w < 0.0 { Quatf { w: -nq.w, x: -nq.x, y: -nq.y, z: -nq.z } } else { nq }
+        }
+        let sp_r: f32 = clamp_sym_f32(-11.0 * fq.x, 5.0)
+        let sp_p: f32 = clamp_sym_f32(-11.0 * fq.y, 5.0)
+        let sp_y: f32 = clamp_sym_f32(-6.0 * fq.z, 3.5)
+        let er: f32 = sp_r - gx
+        let ep: f32 = sp_p - gy
+        let ey: f32 = sp_y - gz
+        let dr: f32 = if init { -(gx - pr) * inv_dt } else { 0.0 }
+        let dp: f32 = if init { -(gy - pp) * inv_dt } else { 0.0 }
+        let dy: f32 = if init { -(gz - py) * inv_dt } else { 0.0 }
+        dr_s = if init { dr_s + d_alpha * (dr - dr_s) } else { dr }
+        dp_s = if init { dp_s + d_alpha * (dp - dp_s) } else { dp }
+        dy_s = if init { dy_s + d_alpha * (dy - dy_s) } else { dy }
+        pr = gx
+        pp = gy
+        py = gz
+        init = true
+        ir = clamp_sym_f32(ir + er * dt, 3.125)
+        ip = clamp_sym_f32(ip + ep * dt, 3.125)
+        iy = clamp_sym_f32(iy + ey * dt, 2.5)
+        let wr: f32 = clamp_sym_f32(0.22 * er + 0.08 * ir + 0.006 * dr_s, 0.70)
+        let wp: f32 = clamp_sym_f32(0.22 * ep + 0.08 * ip + 0.006 * dp_s, 0.70)
+        let wy: f32 = clamp_sym_f32(0.35 * ey + 0.10 * iy, 0.50)
+        let t: f32 = 0.4
+        let o0: f32 = -wr + wp + wy
+        let o1: f32 = wr - wp + wy
+        let o2: f32 = wr + wp - wy
+        let o3: f32 = -wr - wp - wy
+        let mn: f32 = fmin2_f32(fmin2_f32(o0, o1), fmin2_f32(o2, o3))
+        let mx: f32 = fmax2_f32(fmax2_f32(o0, o1), fmax2_f32(o2, o3))
+        let span: f32 = mx - mn
+        let sc: f32 = if span > 1.0 { 1.0 / span } else { 1.0 }
+        acc += clamp_unit_f32(t + o0 * sc) + clamp_unit_f32(t + o1 * sc) + clamp_unit_f32(t + o2 * sc) + clamp_unit_f32(t + o3 * sc)
+    }
+    let dt_ns = (std.perf.now_ns() - t0).to_f64()
+    (dt_ns / iters.to_f64(), std.f32.black_box(acc).to_f64())
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let it_m: u64 = 5_000_000
+    let it_t: u64 = 2_000_000
+    let s1: [f64; 5] = [0.0; 5]
+    let s2: [f64; 5] = [0.0; 5]
+    let s3: [f64; 5] = [0.0; 5]
+    let s4: [f64; 5] = [0.0; 5]
+    let s5: [f64; 5] = [0.0; 5]
+    let s6: [f64; 5] = [0.0; 5]
+    let c1 = 0.0
+    let c2 = 0.0
+    let c3 = 0.0
+    let c4 = 0.0
+    let c5 = 0.0
+    let c6 = 0.0
+    for k in 0..5 {
+        let (v1, k1) = bench_vec3(it_m)
+        s1[k] = v1
+        c1 = k1
+        let (v2, k2) = bench_quat_unit(it_m)
+        s2[k] = v2
+        c2 = k2
+        let (v3, k3) = bench_mat3(it_m)
+        s3[k] = v3
+        c3 = k3
+        let (v4, k4) = bench_ring(it_m)
+        s4[k] = v4
+        c4 = k4
+        let (v5, k5) = bench_tick_f64(it_t)
+        s5[k] = v5
+        c5 = k5
+        let (v6, k6) = bench_tick_f32(it_t)
+        s6[k] = v6
+        c6 = k6
+    }
+    emit_row("vec3_cross_norm", it_m, mut s1, c1)?
+    emit_row("quat_mul_rot_unit", it_m, mut s2, c2)?
+    emit_row("mat3_mul", it_m, mut s3, c3)?
+    emit_row("ring32_push_pop", it_m, mut s4, c4)?
+    emit_row("full_tick_f64", it_t, mut s5, c5)?
+    emit_row("full_tick_f32", it_t, mut s6, c6)?
+    0
+}

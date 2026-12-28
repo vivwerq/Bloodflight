@@ -1,0 +1,137 @@
+/// Typed physical quantities preventing unit confusion between angular rates,
+/// linear accelerations, linear velocities, angles, and normalized actuator demands.
+///
+/// All units are SI (`rad/s`, `m/s²`, `m/s`, `rad`). Explicit validity flags travel with
+/// measurements so downstream estimators and `safety/` never mistake invalid data for zero.
+namespace bloodflight.core.types
+
+/// Explicit measurement validity status carried alongside typed sensor messages.
+@derive(Copy, Eq)
+pub enum SampleValidity {
+    Valid
+    Stale
+    Saturated
+    Invalid
+}
+
+/// Angular velocity vector in body FRD frame, strictly in radians per second (`rad/s`).
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct AngularVelocity {
+    pub rad_per_sec: Vec3 = Vec3.ZERO
+}
+
+/// Linear acceleration / specific force vector, strictly in meters per second squared (`m/s²`).
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct Acceleration {
+    pub m_per_s2: Vec3 = Vec3.ZERO
+}
+
+/// Linear velocity vector, strictly in meters per second (`m/s`).
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct LinearVelocity {
+    pub m_per_s: Vec3 = Vec3.ZERO
+}
+
+/// Scalar angle strictly in radians (`rad`).
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct Radians {
+    pub value: f64 = 0.0
+}
+
+/// Standard Earth gravity magnitude (`m/s²`, ISO 80000-3).
+pub const GRAVITY_M_S2: f64 = 9.806_65
+
+/// Construct an `AngularVelocity` from body-frame rates in `rad/s`.
+@inline
+pub fn AngularVelocity.from_rad_per_sec(x: f64, y: f64, z: f64) -> AngularVelocity {
+    AngularVelocity { rad_per_sec: Vec3 { x, y, z } }
+}
+
+/// Construct an `AngularVelocity` from degrees per second, converting explicitly to `rad/s`.
+@inline
+pub fn AngularVelocity.from_deg_per_sec(x_deg: f64, y_deg: f64, z_deg: f64) -> AngularVelocity {
+    let k = std.f64.PI / 180.0
+    AngularVelocity { rad_per_sec: Vec3 { x: x_deg * k, y: y_deg * k, z: z_deg * k } }
+}
+
+/// True when all three angular rate components are finite.
+@inline
+pub fn AngularVelocity.is_finite(w: AngularVelocity) -> bool {
+    w.rad_per_sec.is_finite()
+}
+
+/// Euclidean angular rate magnitude (`rad/s`).
+@inline
+pub fn AngularVelocity.magnitude(w: AngularVelocity) -> f64 {
+    w.rad_per_sec.norm()
+}
+
+/// Construct an `Acceleration` from SI components (`m/s²`).
+@inline
+pub fn Acceleration.from_m_per_s2(x: f64, y: f64, z: f64) -> Acceleration {
+    Acceleration { m_per_s2: Vec3 { x, y, z } }
+}
+
+/// Construct an `Acceleration` from multiples of standard gravity (`g`).
+@inline
+pub fn Acceleration.from_g(gx: f64, gy: f64, gz: f64) -> Acceleration {
+    Acceleration {
+        m_per_s2: Vec3 {
+            x: gx * GRAVITY_M_S2,
+            y: gy * GRAVITY_M_S2,
+            z: gz * GRAVITY_M_S2,
+        }
+    }
+}
+
+/// True when all three acceleration components are finite.
+@inline
+pub fn Acceleration.is_finite(a: Acceleration) -> bool {
+    a.m_per_s2.is_finite()
+}
+
+/// Euclidean acceleration magnitude (`m/s²`).
+@inline
+pub fn Acceleration.magnitude(a: Acceleration) -> f64 {
+    a.m_per_s2.norm()
+}
+
+/// Construct a `LinearVelocity` from SI components (`m/s`).
+@inline
+pub fn LinearVelocity.from_m_per_s(x: f64, y: f64, z: f64) -> LinearVelocity {
+    LinearVelocity { m_per_s: Vec3 { x, y, z } }
+}
+
+/// True when all three velocity components are finite.
+@inline
+pub fn LinearVelocity.is_finite(v: LinearVelocity) -> bool {
+    v.m_per_s.is_finite()
+}
+
+/// Construct `Radians` directly from radians.
+@inline
+pub fn Radians.from_rad(value: f64) -> Radians {
+    Radians { value }
+}
+
+/// Construct `Radians` from degrees with explicit conversion.
+@inline
+pub fn Radians.from_deg(deg: f64) -> Radians {
+    Radians { value: deg * (std.f64.PI / 180.0) }
+}
+
+/// Convert `Radians` to degrees.
+@inline
+pub fn Radians.to_deg(r: Radians) -> f64 {
+    r.value * (180.0 / std.f64.PI)
+}
+
+/// True when the angle is finite.
+@inline
+pub fn Radians.is_finite(r: Radians) -> bool {
+    std.f64.is_finite(r.value)
+}

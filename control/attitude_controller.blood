@@ -1,0 +1,76 @@
+/// Outer-loop quaternion attitude controller (BF-004).
+/// Maps orientation error (`q_current* ⊗ q_target`) into bounded desired body angular rates (`rad/s`).
+namespace bloodflight.control
+
+/// Attitude proportional gains and angular limits.
+@derive(Copy, Eq)
+pub struct AttitudeControllerConfig {
+    pub kp_roll: f64 = 5.5
+    pub kp_pitch: f64 = 5.5
+    pub kp_yaw: f64 = 3.0
+    pub max_tilt_rad: f64 = 0.785_398_163_397_448_3 // 45 deg
+    pub max_rate_xy_rad_s: f64 = 5.0
+    pub max_rate_yaw_rad_s: f64 = 3.5
+}
+
+/// Validate `AttitudeControllerConfig`.
+pub fn AttitudeControllerConfig.validate(cfg: AttitudeControllerConfig) -> () fails { ControlError } {
+    if !std.f64.is_finite(cfg.kp_roll) || cfg.kp_roll < 0.0
+        || !std.f64.is_finite(cfg.kp_pitch) || cfg.kp_pitch < 0.0
+        || !std.f64.is_finite(cfg.kp_yaw) || cfg.kp_yaw < 0.0
+        || !std.f64.is_finite(cfg.max_tilt_rad) || cfg.max_tilt_rad <= 0.0
+        || !std.f64.is_finite(cfg.max_rate_xy_rad_s) || cfg.max_rate_xy_rad_s <= 0.0
+        || !std.f64.is_finite(cfg.max_rate_yaw_rad_s) || cfg.max_rate_yaw_rad_s <= 0.0
+    {
+        fail .InvalidConfig
+    }
+}
+
+priv fn clamp_val(x: f64, lim: f64) -> f64 {
+    if x < -lim { -lim } else if x > lim { lim } else { x }
+}
+
+/// Compute desired body-frame angular velocity from current and target orientations,
+/// plus yaw-rate feedforward (for rate-mode yaw control while holding level roll/pitch).
+///
+/// Uses canonicalized error quaternion `q_err = (q_cur* ⊗ q_tgt).canonicalize()` so
+/// double cover always picks the shortest rotation path.
+pub fn compute_attitude_rate_setpoint(
+    cfg: AttitudeControllerConfig,
+    current_q: bloodflight.core.types.Quaternion,
+    target_q: bloodflight.core.types.Quaternion,
+    yaw_rate_ff_rad_s: f64,
+) -> bloodflight.core.types.AngularVelocity fails { ControlError } {
+    cfg.validate()?
+    if !current_q.is_finite() || !target_q.is_finite() || !std.f64.is_finite(yaw_rate_ff_rad_s) {
+        fail .NonFiniteInput
+    }
+    let u_cur = current_q.try_normalize() catch { _ => fail .NonFiniteInput }
+    let u_tgt = target_q.try_normalize() catch { _ => fail .NonFiniteInput }
+    let q_err = u_cur.conjugate().mul(u_tgt).try_normalize() catch { _ => fail .NonFiniteInput }
+    let canon = q_err.canonicalize()
+
+    // Small-angle axis-angle error approximation in body frame: e = 2 * q_err.v
+    let wx = clamp_val(2.0 * canon.x * cfg.kp_roll, cfg.max_rate_xy_rad_s)
+    let wy = clamp_val(2.0 * canon.y * cfg.kp_pitch, cfg.max_rate_xy_rad_s)
+    let wz = clamp_val(2.0 * canon.z * cfg.kp_yaw + yaw_rate_ff_rad_s, cfg.max_rate_yaw_rad_s)
+    bloodflight.core.types.AngularVelocity.from_rad_per_sec(wx, wy, wz)
+}
+
+/// Construct a tilt-clamped level-yaw target quaternion from pilot roll/pitch angles.
+pub fn target_quaternion_from_sticks(
+    cfg: AttitudeControllerConfig,
+    roll_rad: f64,
+    pitch_rad: f64,
+    target_yaw_rad: f64,
+) -> bloodflight.core.types.Quaternion fails { ControlError } {
+    cfg.validate()?
+    if !std.f64.is_finite(roll_rad) || !std.f64.is_finite(pitch_rad) || !std.f64.is_finite(target_yaw_rad) {
+        fail .NonFiniteInput
+    }
+    let r = clamp_val(roll_rad, cfg.max_tilt_rad)
+    let p = clamp_val(pitch_rad, cfg.max_tilt_rad)
+    bloodflight.estimation.quaternion_from_euler(r, p, target_yaw_rad) catch {
+        _ => fail .NonFiniteInput
+    }
+}

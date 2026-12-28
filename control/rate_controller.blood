@@ -1,0 +1,193 @@
+/// Inner-loop PID angular rate controller (BF-004).
+///
+/// Features:
+/// - Derivative-on-measurement (eliminates derivative kick on step setpoint changes).
+/// - Low-pass filtered derivative term to suppress IMU gyro noise.
+/// - Conditional anti-windup clamping against actuator saturation.
+/// - Strictly separates desired command output from safety output-inhibit authority.
+namespace bloodflight.control
+
+/// Explicit errors returned by controllers and control allocation.
+@derive(Copy, Eq)
+pub enum ControlError {
+    InvalidConfig
+    NonFiniteInput
+    InvalidDt
+}
+
+/// Single-axis PID gain set.
+@derive(Copy, Eq)
+pub struct AxisPidGains {
+    pub kp: f64 = 0.15
+    pub ki: f64 = 0.05
+    pub kd: f64 = 0.004
+    pub integral_limit: f64 = 0.30
+    pub output_limit: f64 = 0.80
+}
+
+/// Per-axis state for one PID rate axis.
+@derive(Copy, Eq)
+pub struct AxisPidState {
+    integral: f64 = 0.0
+    prev_measurement: f64 = 0.0
+    d_filter: bloodflight.core.math.FirstOrderLpf = bloodflight.core.math.FirstOrderLpf {}
+    initialized: bool = false
+}
+
+/// 3-axis rate controller configuration.
+@derive(Eq)
+pub struct RateControllerConfig {
+    pub roll: AxisPidGains = AxisPidGains {
+        kp: 0.22, ki: 0.08, kd: 0.006, integral_limit: 0.25, output_limit: 0.70,
+    }
+    pub pitch: AxisPidGains = AxisPidGains {
+        kp: 0.22, ki: 0.08, kd: 0.006, integral_limit: 0.25, output_limit: 0.70,
+    }
+    pub yaw: AxisPidGains = AxisPidGains {
+        kp: 0.35, ki: 0.10, kd: 0.0, integral_limit: 0.25, output_limit: 0.50,
+    }
+    pub d_cutoff_hz: f64 = 40.0
+    pub max_dt_s: f64 = 0.05
+}
+
+/// Stateful 3-axis angular rate PID controller (zero heap allocation).
+@derive(Eq)
+pub struct RateController {
+    pub config: RateControllerConfig = RateControllerConfig {}
+    roll_state: AxisPidState = AxisPidState {}
+    pitch_state: AxisPidState = AxisPidState {}
+    yaw_state: AxisPidState = AxisPidState {}
+}
+
+priv fn validate_gains(g: AxisPidGains) -> () fails { ControlError } {
+    if !std.f64.is_finite(g.kp) || !std.f64.is_finite(g.ki) || !std.f64.is_finite(g.kd)
+        || !std.f64.is_finite(g.integral_limit) || !std.f64.is_finite(g.output_limit)
+    {
+        fail .InvalidConfig
+    }
+    if g.kp < 0.0 || g.ki < 0.0 || g.kd < 0.0 || g.integral_limit < 0.0 || g.output_limit <= 0.0 {
+        fail .InvalidConfig
+    }
+}
+
+priv fn clamp_sym(x: f64, lim: f64) -> f64 {
+    if x < -lim { -lim } else if x > lim { lim } else { x }
+}
+
+priv fn step_axis(
+    mut st: AxisPidState,
+    g: AxisPidGains,
+    setpoint: f64,
+    measurement: f64,
+    dt_s: f64,
+    inv_dt: f64,
+    d_alpha: f64,
+    allow_integrate: bool,
+) -> f64 fails { ControlError } {
+    if !std.f64.is_finite(setpoint) || !std.f64.is_finite(measurement) {
+        fail .NonFiniteInput
+    }
+    let err = setpoint - measurement
+    let p_term = g.kp * err
+
+    // Derivative-on-measurement (avoids setpoint kick); multiply by precomputed `inv_dt`.
+    let d_raw = if st.initialized {
+        -(measurement - st.prev_measurement) * inv_dt
+    } else {
+        0.0
+    }
+    let d_filt = st.d_filter.update(d_raw, d_alpha) catch { _ => fail .NonFiniteInput }
+    let d_term = g.kd * d_filt
+    st.prev_measurement = measurement
+    st.initialized = true
+
+    // Conditional anti-windup: only integrate when output isn't pushed further into saturation
+    let unsat = p_term + st.integral * g.ki + d_term
+    let pushing_hi = unsat >= g.output_limit && err > 0.0
+    let pushing_lo = unsat <= -g.output_limit && err < 0.0
+    if allow_integrate && g.ki > 0.0 && !pushing_hi && !pushing_lo {
+        let max_i_state = if g.ki > 0.0 { g.integral_limit / g.ki } else { 0.0 }
+        st.integral = clamp_sym(st.integral + err * dt_s, max_i_state)
+    }
+
+    let total = p_term + st.integral * g.ki + d_term
+    if !std.f64.is_finite(total) { fail .NonFiniteInput }
+    clamp_sym(total, g.output_limit)
+}
+
+/// Construct a validated `RateController`.
+pub fn RateController.new(cfg: RateControllerConfig) -> RateController fails { ControlError } {
+    validate_gains(cfg.roll)?
+    validate_gains(cfg.pitch)?
+    validate_gains(cfg.yaw)?
+    if !std.f64.is_finite(cfg.d_cutoff_hz) || cfg.d_cutoff_hz <= 0.0 { fail .InvalidConfig }
+    if !std.f64.is_finite(cfg.max_dt_s) || cfg.max_dt_s <= 0.0 { fail .InvalidConfig }
+    RateController { config: cfg.clone() }
+}
+
+/// Reset integrators and derivative filter states (must be called whenever disarmed).
+pub fn RateController.reset(mut ctrl: RateController) {
+    ctrl.roll_state = AxisPidState {}
+    ctrl.pitch_state = AxisPidState {}
+    ctrl.yaw_state = AxisPidState {}
+}
+
+/// Compute desired normalized body wrench `(roll, pitch, yaw, thrust)`.
+/// When `allow_integrate` is `false` (e.g., disarmed or saturated), integrators hold or stay zero.
+pub fn RateController.update(
+    mut ctrl: RateController,
+    target_rate: bloodflight.core.types.AngularVelocity,
+    measured_rate: bloodflight.core.types.AngularVelocity,
+    collective_thrust: f64,
+    dt_s: f64,
+    allow_integrate: bool,
+) -> bloodflight.vehicle.BodyWrenchCommand fails { ControlError } {
+    if !target_rate.is_finite() || !measured_rate.is_finite() || !std.f64.is_finite(collective_thrust) {
+        fail .NonFiniteInput
+    }
+    if !std.f64.is_finite(dt_s) || dt_s <= 0.0 || dt_s > ctrl.config.max_dt_s {
+        fail .InvalidDt
+    }
+    let d_alpha = bloodflight.core.math.compute_lpf_alpha(ctrl.config.d_cutoff_hz, dt_s) catch {
+        _ => fail .InvalidConfig
+    }
+    let inv_dt = 1.0 / dt_s
+    let roll = step_axis(
+        mut ctrl.roll_state,
+        ctrl.config.roll,
+        target_rate.rad_per_sec.x,
+        measured_rate.rad_per_sec.x,
+        dt_s,
+        inv_dt,
+        d_alpha,
+        allow_integrate,
+    )?
+    let pitch = step_axis(
+        mut ctrl.pitch_state,
+        ctrl.config.pitch,
+        target_rate.rad_per_sec.y,
+        measured_rate.rad_per_sec.y,
+        dt_s,
+        inv_dt,
+        d_alpha,
+        allow_integrate,
+    )?
+    let yaw = step_axis(
+        mut ctrl.yaw_state,
+        ctrl.config.yaw,
+        target_rate.rad_per_sec.z,
+        measured_rate.rad_per_sec.z,
+        dt_s,
+        inv_dt,
+        d_alpha,
+        allow_integrate,
+    )?
+    let thrust = if collective_thrust < 0.0 {
+        0.0
+    } else if collective_thrust > 1.0 {
+        1.0
+    } else {
+        collective_thrust
+    }
+    bloodflight.vehicle.BodyWrenchCommand { roll, pitch, yaw, thrust }
+}

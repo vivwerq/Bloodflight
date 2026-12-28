@@ -1,0 +1,53 @@
+/// Aggregated sensor and subsystem health snapshot evaluated independently by `safety/` (BF-005).
+namespace bloodflight.safety
+
+/// Snapshot of all safety-relevant health conditions for a single control cycle.
+@derive(Copy, Eq)
+pub struct HealthSnapshot {
+    pub imu_valid: bool = false
+    pub imu_fresh: bool = false
+    pub estimator_healthy: bool = false
+    pub rc_fresh: bool = false
+    pub watchdog_ok: bool = false
+    pub kill_switch: bool = false
+    pub arm_requested: bool = false
+    pub throttle_low: bool = false
+}
+
+/// Compute a fail-closed `HealthSnapshot` from current timestamps and subsystem states.
+pub fn evaluate_health(
+    imu_valid: bool,
+    imu_ts: bloodflight.core.types.Timestamp,
+    imu_max_age: bloodflight.core.types.Duration,
+    estimator_health: bloodflight.estimation.EstimatorHealth,
+    rc: bloodflight.drivers.RcSetpoint,
+    rc_max_age: bloodflight.core.types.Duration,
+    wd: bloodflight.middleware.Watchdog,
+    now: bloodflight.core.types.Timestamp,
+    arm_max_throttle: f64,
+) -> HealthSnapshot {
+    let imu_fresh = if imu_valid {
+        imu_ts.is_fresh(now, imu_max_age) catch {
+            bloodflight.core.types.TimeError.NonMonotonic => false
+            bloodflight.core.types.TimeError.Overflow => false
+            bloodflight.core.types.TimeError.Underflow => false
+            bloodflight.core.types.TimeError.InvalidPeriod => false
+        }
+    } else {
+        false
+    }
+    let est_ok = estimator_health is .Healthy || estimator_health is .DegradedAccelRejected
+    let rc_fresh = rc.is_usable(now, rc_max_age)
+    let wd_ok = !wd.is_expired(now)
+    let thr_low = rc_fresh && std.f64.is_finite(rc.throttle) && rc.throttle <= arm_max_throttle
+    HealthSnapshot {
+        imu_valid,
+        imu_fresh,
+        estimator_healthy: est_ok,
+        rc_fresh,
+        watchdog_ok: wd_ok,
+        kill_switch: rc.kill_switch,
+        arm_requested: rc.arm_requested,
+        throttle_low: thr_low,
+    }
+}

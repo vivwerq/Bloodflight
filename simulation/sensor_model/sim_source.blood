@@ -1,0 +1,112 @@
+/// Hardware-independent simulated sensor input source (BF-001).
+/// Produces deterministic, timestamped `ImuSample` values without OS clocks, I/O, or hardware.
+namespace bloodflight.simulation
+
+/// Explicit scenario mode for the BF-001 deterministic IMU stub source.
+@derive(Copy, Eq)
+pub enum ImuScenario {
+    HoverLevel
+    ConstantYawRate { yaw_rad_s: f64 }
+    FaultedNan
+    StaleTimestamp
+}
+
+/// Deterministic simulated IMU sample generator state.
+@derive(Copy, Eq)
+pub struct SimImuSource {
+    pub next_seq: u64 = 0
+    pub current_ts: bloodflight.core.types.Timestamp = bloodflight.core.types.Timestamp.ZERO
+    pub step: bloodflight.core.types.Duration = bloodflight.core.types.Duration.from_us(1_000)
+    pub scenario: ImuScenario = .HoverLevel
+}
+
+/// Construct a deterministic simulated IMU source starting at `start_ts` with period `step`.
+/// Fails with `TimeError.InvalidPeriod` if `step` is zero.
+pub fn SimImuSource.new(
+    start_ts: bloodflight.core.types.Timestamp,
+    step: bloodflight.core.types.Duration,
+    scenario: ImuScenario,
+) -> SimImuSource fails { bloodflight.core.types.TimeError } {
+    if step.micros == 0 { fail .InvalidPeriod }
+    SimImuSource {
+        next_seq: 0,
+        current_ts: start_ts,
+        step,
+        scenario,
+    }
+}
+
+/// Emit the next deterministic `ImuSample` and advance the simulated clock.
+/// In NED/FRD convention, a level stationary quadcopter measures specific force `(0, 0, -g)`.
+pub fn SimImuSource.next_sample(
+    mut src: SimImuSource,
+) -> bloodflight.core.messaging.ImuSample fails { bloodflight.core.types.TimeError } {
+    let seq = src.next_seq
+    let ts = src.current_ts
+    let next_ts = ts.checked_add(src.step)?
+    src.next_seq += 1
+    src.current_ts = next_ts
+
+    match src.scenario {
+        .HoverLevel => bloodflight.core.messaging.ImuSample {
+            header: bloodflight.core.messaging.MessageHeader {
+                seq,
+                timestamp: ts,
+                validity: .Valid,
+            },
+            angular_velocity: bloodflight.core.types.AngularVelocity.from_rad_per_sec(0.0, 0.0, 0.0),
+            acceleration: bloodflight.core.types.Acceleration.from_m_per_s2(
+                0.0,
+                0.0,
+                -bloodflight.core.types.GRAVITY_M_S2,
+            ),
+            temperature_c: 25.0,
+        }
+        .ConstantYawRate { yaw_rad_s } => bloodflight.core.messaging.ImuSample {
+            header: bloodflight.core.messaging.MessageHeader {
+                seq,
+                timestamp: ts,
+                validity: .Valid,
+            },
+            angular_velocity: bloodflight.core.types.AngularVelocity.from_rad_per_sec(0.0, 0.0, yaw_rad_s),
+            acceleration: bloodflight.core.types.Acceleration.from_m_per_s2(
+                0.0,
+                0.0,
+                -bloodflight.core.types.GRAVITY_M_S2,
+            ),
+            temperature_c: 25.0,
+        }
+        .FaultedNan => bloodflight.core.messaging.ImuSample {
+            header: bloodflight.core.messaging.MessageHeader {
+                seq,
+                timestamp: ts,
+                validity: .Invalid,
+            },
+            angular_velocity: bloodflight.core.types.AngularVelocity.from_rad_per_sec(
+                std.f64.NAN,
+                0.0,
+                0.0,
+            ),
+            acceleration: bloodflight.core.types.Acceleration.from_m_per_s2(
+                0.0,
+                0.0,
+                std.f64.INFINITY,
+            ),
+            temperature_c: 25.0,
+        }
+        .StaleTimestamp => bloodflight.core.messaging.ImuSample {
+            header: bloodflight.core.messaging.MessageHeader {
+                seq,
+                timestamp: bloodflight.core.types.Timestamp.ZERO,
+                validity: .Stale,
+            },
+            angular_velocity: bloodflight.core.types.AngularVelocity.from_rad_per_sec(0.0, 0.0, 0.0),
+            acceleration: bloodflight.core.types.Acceleration.from_m_per_s2(
+                0.0,
+                0.0,
+                -bloodflight.core.types.GRAVITY_M_S2,
+            ),
+            temperature_c: 25.0,
+        }
+    }
+}

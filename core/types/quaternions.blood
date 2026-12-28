@@ -1,0 +1,221 @@
+/// Hamilton unit quaternion (`w, x, y, z`) representing 3D orientation.
+///
+/// Convention (matching aerospace / PX4 NED-FRD):
+/// - Scalar-first storage `(w, x, y, z)` with identity `(1, 0, 0, 0)`.
+/// - Represents rotation from body frame (FRD) into world frame (NED):
+///   `v_world = q.rotate_vec3(v_body)`.
+/// - Zero heap allocation, explicit failure on zero-norm or non-finite inputs.
+namespace bloodflight.core.types
+
+/// Scalar-first Hamilton quaternion (`f64`, 32 bytes, zero heap allocation).
+@repr(C)
+@derive(Copy, Eq)
+pub struct Quaternion {
+    pub w: f64 = 1.0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+}
+
+pub const Quaternion.IDENTITY: Quaternion = Quaternion { w: 1.0, x: 0.0, y: 0.0, z: 0.0 }
+
+/// Construct a quaternion from scalar `w` and vector part `(x, y, z)`.
+@inline
+pub fn Quaternion.new(w: f64, x: f64, y: f64, z: f64) -> Quaternion {
+    Quaternion { w, x, y, z }
+}
+
+/// True when all four components are finite IEEE-754 numbers.
+@inline
+pub fn Quaternion.is_finite(q: Quaternion) -> bool {
+    std.f64.is_finite(q.w)
+        && std.f64.is_finite(q.x)
+        && std.f64.is_finite(q.y)
+        && std.f64.is_finite(q.z)
+}
+
+/// Squared Euclidean norm `w² + x² + y² + z²`.
+@inline
+pub fn Quaternion.norm_sq(q: Quaternion) -> f64 {
+    q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z
+}
+
+/// Overflow- and underflow-safe quaternion norm with a fast path for normal finite magnitudes.
+pub fn Quaternion.norm(q: Quaternion) -> f64 {
+    let n2 = q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z
+    if n2 > 1.0e-200 && n2 < 1.0e200 {
+        return std.f64.sqrt(n2)
+    }
+    if !q.is_finite() {
+        return std.f64.sqrt(n2)
+    }
+    let m0 = std.f64.max(q.w.abs(), q.x.abs())
+    let m1 = std.f64.max(q.y.abs(), q.z.abs())
+    let m = std.f64.max(m0, m1)
+    if m == 0.0 { return 0.0 }
+    let sw = q.w / m
+    let sx = q.x / m
+    let sy = q.y / m
+    let sz = q.z / m
+    m * std.f64.sqrt(sw * sw + sx * sx + sy * sy + sz * sz)
+}
+
+/// Safely normalize `q` to unit length with a fast path for normal finite magnitudes and
+/// max-component scaling fallback so extreme quaternions never overflow or underflow.
+/// `NaN`, `±Inf`, and zero quaternions always fail explicitly with `MathError`.
+pub fn Quaternion.try_normalize(q: Quaternion) -> Quaternion fails { MathError } {
+    let n2 = q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z
+    if n2 > 1.0e-200 && n2 < 1.0e200 {
+        let inv = 1.0 / std.f64.sqrt(n2)
+        return Quaternion { w: q.w * inv, x: q.x * inv, y: q.y * inv, z: q.z * inv }
+    }
+    if !q.is_finite() { fail .NonFiniteInput }
+    let m0 = std.f64.max(q.w.abs(), q.x.abs())
+    let m1 = std.f64.max(q.y.abs(), q.z.abs())
+    let m = std.f64.max(m0, m1)
+    if m == 0.0 { fail .ZeroNorm }
+    let sw = q.w / m
+    let sx = q.x / m
+    let sy = q.y / m
+    let sz = q.z / m
+    let d = std.f64.sqrt(sw * sw + sx * sx + sy * sy + sz * sz)
+    if !std.f64.is_finite(d) || d == 0.0 { fail .DegenerateNorm }
+    let inv = 1.0 / d
+    let out = Quaternion { w: sw * inv, x: sx * inv, y: sy * inv, z: sz * inv }
+    if !out.is_finite() { fail .DegenerateNorm }
+    out
+}
+
+/// Canonicalize the double-cover sign so `w >= 0` (if `w == 0`, first nonzero component > 0).
+@inline
+pub fn Quaternion.canonicalize(q: Quaternion) -> Quaternion {
+    let flip = if q.w < 0.0 {
+        true
+    } else if q.w == 0.0 && q.x < 0.0 {
+        true
+    } else if q.w == 0.0 && q.x == 0.0 && q.y < 0.0 {
+        true
+    } else if q.w == 0.0 && q.x == 0.0 && q.y == 0.0 && q.z < 0.0 {
+        true
+    } else {
+        false
+    }
+    if flip {
+        Quaternion { w: -q.w, x: -q.x, y: -q.y, z: -q.z }
+    } else {
+        q
+    }
+}
+
+/// Quaternion conjugate `(w, -x, -y, -z)`. For unit quaternions, equals the inverse.
+@inline
+pub fn Quaternion.conjugate(q: Quaternion) -> Quaternion {
+    Quaternion { w: q.w, x: -q.x, y: -q.y, z: -q.z }
+}
+
+/// Exact multiplicative inverse `q* / ||q||²`.
+/// Fails on non-finite or zero quaternions.
+pub fn Quaternion.try_inverse(q: Quaternion) -> Quaternion fails { MathError } {
+    let unit = q.try_normalize()?
+    let n = q.norm()
+    if !std.f64.is_finite(n) || n == 0.0 { fail .DegenerateNorm }
+    let inv_n = 1.0 / n
+    let out = Quaternion {
+        w: unit.w * inv_n,
+        x: -unit.x * inv_n,
+        y: -unit.y * inv_n,
+        z: -unit.z * inv_n,
+    }
+    if !out.is_finite() { fail .DegenerateNorm }
+    out
+}
+
+/// Hamilton product `a ⊗ b`. Applying `a.mul(b)` to a vector applies `b` first, then `a`.
+@inline
+pub fn Quaternion.mul(a: Quaternion, b: Quaternion) -> Quaternion {
+    Quaternion {
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    }
+}
+
+/// Rotate `v` by an already-normalized unit quaternion `u` (no redundant normalization).
+@inline
+pub fn Quaternion.rotate_unit_vec3(u: Quaternion, v: Vec3) -> Vec3 {
+    let tx = 2.0 * (u.y * v.z - u.z * v.y)
+    let ty = 2.0 * (u.z * v.x - u.x * v.z)
+    let tz = 2.0 * (u.x * v.y - u.y * v.x)
+    Vec3 {
+        x: v.x + u.w * tx + (u.y * tz - u.z * ty),
+        y: v.y + u.w * ty + (u.z * tx - u.x * tz),
+        z: v.z + u.w * tz + (u.x * ty - u.y * tx),
+    }
+}
+
+/// Closed-form inverse rotation of world unit `+Z` (`(0, 0, 1)`) into body frame for a unit quaternion.
+@inline
+pub fn Quaternion.inv_rotate_unit_z(u: Quaternion) -> Vec3 {
+    Vec3 {
+        x: 2.0 * (u.x * u.z - u.w * u.y),
+        y: 2.0 * (u.y * u.z + u.w * u.x),
+        z: 1.0 - 2.0 * (u.x * u.x + u.y * u.y),
+    }
+}
+
+/// Rotate `v` by unit quaternion `q` using `v + 2 w (q_v × v) + 2 (q_v × (q_v × v))`.
+/// Requires `q` to be finite and normalized; fails otherwise to prevent silent scaling corruption.
+pub fn Quaternion.try_rotate_vec3(q: Quaternion, v: Vec3) -> Vec3 fails { MathError } {
+    if !q.is_finite() || !v.is_finite() { fail .NonFiniteInput }
+    let u = q.try_normalize()?
+    let out = u.rotate_unit_vec3(v)
+    if !out.is_finite() { fail .DegenerateNorm }
+    out
+}
+
+/// Inverse-rotate `v` (world NED -> body FRD) by unit quaternion `q`.
+pub fn Quaternion.try_inverse_rotate_vec3(q: Quaternion, v: Vec3) -> Vec3 fails { MathError } {
+    q.conjugate().try_rotate_vec3(v)?
+}
+
+/// Build a unit quaternion from a rotation axis (normalized safely) and angle in radians.
+pub fn Quaternion.from_axis_angle(axis: Vec3, angle_rad: f64) -> Quaternion fails { MathError } {
+    if !std.f64.is_finite(angle_rad) { fail .NonFiniteInput }
+    let unit_axis = axis.try_normalize()?
+    let half = angle_rad * 0.5
+    let s = std.f64.sin(half)
+    let c = std.f64.cos(half)
+    let raw = Quaternion {
+        w: c,
+        x: unit_axis.x * s,
+        y: unit_axis.y * s,
+        z: unit_axis.z * s,
+    }
+    raw.try_normalize()?
+}
+
+/// Dot product of two quaternions.
+@inline
+pub fn Quaternion.dot(a: Quaternion, b: Quaternion) -> f64 {
+    a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+/// Component-wise approximate equality (strict sign match).
+@inline
+pub fn Quaternion.approx_eq(a: Quaternion, b: Quaternion, eps: f64) -> bool {
+    if !std.f64.is_finite(eps) || eps < 0.0 { return false }
+    if !a.is_finite() || !b.is_finite() { return false }
+    (a.w - b.w).abs() <= eps
+        && (a.x - b.x).abs() <= eps
+        && (a.y - b.y).abs() <= eps
+        && (a.z - b.z).abs() <= eps
+}
+
+/// Orientation equivalence accounting for quaternion double cover (`q` and `-q` are identical rotations).
+@inline
+pub fn Quaternion.same_rotation(a: Quaternion, b: Quaternion, eps: f64) -> bool {
+    if a.approx_eq(b, eps) { return true }
+    let neg_b = Quaternion { w: -b.w, x: -b.x, y: -b.y, z: -b.z }
+    a.approx_eq(neg_b, eps)
+}

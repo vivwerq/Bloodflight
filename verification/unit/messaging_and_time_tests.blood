@@ -1,0 +1,137 @@
+/// BF-001 unit verification tests for monotonic timestamps, wraparound, ring buffers, and sim source.
+namespace bloodflight.verification.unit
+
+test "timestamp ordering, freshness, and u64 wraparound" {
+    let t0 = bloodflight.core.types.Timestamp.from_us(1_000)
+    let t1 = bloodflight.core.types.Timestamp.from_us(2_500)
+    assert t0.is_before(t1)
+    assert t1.is_after(t0)
+
+    let dt = t1.checked_elapsed(t0)?
+    assert dt.micros == 1_500
+    assert (dt.as_secs_f64() - 0.001_5).abs() <= 1.0e-12
+
+    let back = try t0.checked_elapsed(t1)
+    assert back is .Err(.NonMonotonic)
+
+    assert t0.is_fresh(t1, bloodflight.core.types.Duration.from_us(1_500))?
+    assert !t0.is_fresh(t1, bloodflight.core.types.Duration.from_us(1_499))?
+
+    // Wrapping across std.u64.MAX
+    let near_max = bloodflight.core.types.Timestamp.from_us(std.u64.MAX - 10)
+    let ov = try near_max.checked_add(bloodflight.core.types.Duration.from_us(20))
+    assert ov is .Err(.Overflow)
+
+    let wrapped = near_max.wrapping_add(bloodflight.core.types.Duration.from_us(20))
+    assert wrapped.micros == 9
+    assert wrapped.wrapping_elapsed(near_max).micros == 20
+}
+
+test "tick32 hardware-timer wraparound and monotonic 64-bit extension" {
+    let prev = bloodflight.core.types.Timestamp.from_us(0x0000_0001_FFFF_FFF0)
+    let tick_after_wrap = bloodflight.core.types.Tick32 { micros: 0x0000_0020 }
+    let tick_before_wrap = bloodflight.core.types.Tick32 { micros: 0xFFFF_FFF0 }
+
+    assert tick_after_wrap.is_after_wrapping(tick_before_wrap)
+    assert !tick_before_wrap.is_after_wrapping(tick_after_wrap)
+    assert tick_after_wrap.wrapping_elapsed(tick_before_wrap).micros == 0x30
+
+    let extended = bloodflight.core.types.Tick32.extend_monotonic(prev, tick_after_wrap)?
+    assert extended.micros == 0x0000_0002_0000_0020
+
+    // Backward tick within half-range is rejected as non-monotonic
+    let tick_old = bloodflight.core.types.Tick32 { micros: 0xFFFF_FF00 }
+    let rejected = try bloodflight.core.types.Tick32.extend_monotonic(prev, tick_old)
+    assert rejected is .Err(.NonMonotonic)
+}
+
+test "fixed-capacity ring buffer FIFO, reject, overwrite, and drop counting" {
+    let rb = bloodflight.core.messaging.ImuRingBuffer.new()
+    assert rb.capacity() == 32
+    assert rb.is_empty()
+    assert !rb.is_full()
+    assert rb.peek_oldest() is .None
+    assert rb.peek_latest() is .None
+    assert (try rb.pop()) is .Err(.Empty)
+
+    let src = bloodflight.simulation.SimImuSource.new(
+        bloodflight.core.types.Timestamp.from_us(10_000),
+        bloodflight.core.types.Duration.from_us(1_000),
+        .HoverLevel,
+    )?
+
+    for _ in 0..32 {
+        let s = src.next_sample()?
+        assert s.is_usable()
+        let outcome = rb.push(s, .RejectWhenFull)?
+        assert outcome is .Stored
+    }
+
+    assert rb.is_full()
+    assert rb.len() == 32
+    assert rb.dropped_count() == 0
+
+    // RejectWhenFull fails cleanly and increments dropped count
+    let extra = src.next_sample()?
+    assert (try rb.push(extra, .RejectWhenFull)) is .Err(.Full)
+    assert rb.dropped_count() == 1
+    assert rb.len() == 32
+
+    // OverwriteOldest replaces seq 0 with seq 32, leaving seq 1 as oldest
+    let ov_outcome = rb.push(extra, .OverwriteOldest)?
+    assert ov_outcome is .OverwroteOldest
+    assert rb.dropped_count() == 2
+    assert rb.len() == 32
+
+    let .Some(oldest) = rb.peek_oldest() else {
+        assert false
+        return
+    }
+    assert oldest.header.seq == 1
+    let .Some(latest) = rb.peek_latest() else {
+        assert false
+        return
+    }
+    assert latest.header.seq == 32
+
+    // Drain in exact FIFO order (seq 1..=32)
+    for expected_seq in 1..=32 {
+        let popped = rb.pop()?
+        assert popped.header.seq == expected_seq
+    }
+    assert rb.is_empty()
+    assert (try rb.pop()) is .Err(.Empty)
+}
+
+test "simulated sensor scenarios and fail-closed actuator placeholder" {
+    let bad_src = try bloodflight.simulation.SimImuSource.new(
+        bloodflight.core.types.Timestamp.ZERO,
+        bloodflight.core.types.Duration.ZERO,
+        .HoverLevel,
+    )
+    assert bad_src is .Err(.InvalidPeriod)
+
+    let fault_src = bloodflight.simulation.SimImuSource.new(
+        bloodflight.core.types.Timestamp.ZERO,
+        bloodflight.core.types.Duration.from_us(1_000),
+        .FaultedNan,
+    )?
+    let bad_sample = fault_src.next_sample()?
+    assert !bad_sample.is_usable()
+
+    let stale_src = bloodflight.simulation.SimImuSource.new(
+        bloodflight.core.types.Timestamp.from_us(100_000),
+        bloodflight.core.types.Duration.from_us(1_000),
+        .StaleTimestamp,
+    )?
+    let stale_sample = stale_src.next_sample()?
+    assert !stale_sample.is_usable()
+
+    let cmd = bloodflight.core.messaging.ActuatorCommandPlaceholder {}
+    assert cmd.inhibited
+    assert cmd.motors_normalized[0] == 0.0
+    assert cmd.motors_normalized[3] == 0.0
+
+    let desc = bloodflight.core.messaging.topic_descriptor(.ImuRaw)
+    assert desc.capacity == bloodflight.core.messaging.RING_CAPACITY
+}

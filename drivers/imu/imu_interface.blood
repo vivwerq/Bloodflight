@@ -1,0 +1,107 @@
+/// Hardware-independent sensor contracts and validation helpers (BF-002).
+/// Real SPI/I2C/DMA drivers in Track B implement these narrow data contracts behind `embedded/hal/`.
+namespace bloodflight.drivers
+
+/// Explicit errors produced during sensor range, freshness, or configuration validation.
+@derive(Copy, Eq)
+pub enum SensorError {
+    InvalidConfig
+    NonFiniteReading
+    OutOfRange
+    StaleSample
+    NonMonotonicTimestamp
+    SensorFault
+}
+
+/// Static range and freshness limits for an IMU device.
+@derive(Copy, Eq)
+pub struct ImuSpec {
+    pub max_gyro_rad_s: f64 = 34.906_585_039_886_59 // 2000 deg/s
+    pub max_accel_m_s2: f64 = 156.906_4             // 16 g
+    pub max_age: bloodflight.core.types.Duration = bloodflight.core.types.Duration.from_us(5_000)
+}
+
+/// Normalized pilot / remote-control setpoint entering the core stack.
+/// `roll_rad`, `pitch_rad` are tilt targets; `yaw_rate_rad_s` is body yaw rate; `throttle` is `[0, 1]`.
+@derive(Copy, Eq)
+pub struct RcSetpoint {
+    pub header: bloodflight.core.messaging.MessageHeader = bloodflight.core.messaging.MessageHeader {}
+    pub roll_rad: f64 = 0.0
+    pub pitch_rad: f64 = 0.0
+    pub yaw_rate_rad_s: f64 = 0.0
+    pub throttle: f64 = 0.0
+    pub arm_requested: bool = false
+    pub kill_switch: bool = false
+}
+
+/// Validate `ImuSpec` thresholds before use.
+pub fn ImuSpec.validate(spec: ImuSpec) -> () fails { SensorError } {
+    if !std.f64.is_finite(spec.max_gyro_rad_s) || spec.max_gyro_rad_s <= 0.0 { fail .InvalidConfig }
+    if !std.f64.is_finite(spec.max_accel_m_s2) || spec.max_accel_m_s2 <= 0.0 { fail .InvalidConfig }
+    if spec.max_age.micros == 0 { fail .InvalidConfig }
+}
+
+/// Validate raw IMU measurement finiteness, validity flag, range, monotonicity, and freshness.
+/// Does not mutate hardware state; returns explicit `SensorError` on any anomaly.
+pub fn validate_imu_sample(
+    sample: bloodflight.core.messaging.ImuSample,
+    spec: ImuSpec,
+    last_ts: bloodflight.core.types.Timestamp,
+    has_last_ts: bool,
+    now: bloodflight.core.types.Timestamp,
+) -> () fails { SensorError } {
+    spec.validate()?
+    if !(sample.header.validity is .Valid) { fail .SensorFault }
+    if !sample.angular_velocity.is_finite()
+        || !sample.acceleration.is_finite()
+        || !std.f64.is_finite(sample.temperature_c)
+    {
+        fail .NonFiniteReading
+    }
+    let w = sample.angular_velocity.rad_per_sec
+    if w.x.abs() > spec.max_gyro_rad_s
+        || w.y.abs() > spec.max_gyro_rad_s
+        || w.z.abs() > spec.max_gyro_rad_s
+    {
+        fail .OutOfRange
+    }
+    let a = sample.acceleration.m_per_s2
+    if a.x.abs() > spec.max_accel_m_s2
+        || a.y.abs() > spec.max_accel_m_s2
+        || a.z.abs() > spec.max_accel_m_s2
+    {
+        fail .OutOfRange
+    }
+    if has_last_ts && !sample.header.timestamp.is_after(last_ts) {
+        fail .NonMonotonicTimestamp
+    }
+    let fresh = sample.header.timestamp.is_fresh(now, spec.max_age) catch {
+        bloodflight.core.types.TimeError.NonMonotonic => fail .NonMonotonicTimestamp
+        _ => fail .StaleSample
+    }
+    if !fresh { fail .StaleSample }
+}
+
+/// True when an `RcSetpoint` is valid, finite, fresh, and within normalized throttle bounds.
+pub fn RcSetpoint.is_usable(
+    sp: RcSetpoint,
+    now: bloodflight.core.types.Timestamp,
+    max_age: bloodflight.core.types.Duration,
+) -> bool {
+    if !(sp.header.validity is .Valid) { return false }
+    if !std.f64.is_finite(sp.roll_rad)
+        || !std.f64.is_finite(sp.pitch_rad)
+        || !std.f64.is_finite(sp.yaw_rate_rad_s)
+        || !std.f64.is_finite(sp.throttle)
+    {
+        return false
+    }
+    if sp.throttle < 0.0 || sp.throttle > 1.0 { return false }
+    let fresh = sp.header.timestamp.is_fresh(now, max_age) catch {
+        bloodflight.core.types.TimeError.NonMonotonic => return false
+        bloodflight.core.types.TimeError.Overflow => return false
+        bloodflight.core.types.TimeError.Underflow => return false
+        bloodflight.core.types.TimeError.InvalidPeriod => return false
+    }
+    fresh
+}

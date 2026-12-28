@@ -1,0 +1,174 @@
+/// Core numeric error types and three-dimensional vectors (`Vec3`) for BLOODFLIGHT.
+///
+/// Frame convention: NED world frame (`+X` North, `+Y` East, `+Z` Down) and FRD body frame
+/// (`+X` Forward, `+Y` Right, `+Z` Down). All scalar values use `f64` for BF-001 host reference
+/// precision with zero heap allocation and explicit failure on invalid inputs.
+namespace bloodflight.core.types
+
+/// Explicit numerical errors returned by fallible math primitives.
+/// Core functions never silently propagate `NaN` from zero-length normalization or singular matrices.
+@derive(Copy, Eq)
+pub enum MathError {
+    NonFiniteInput
+    ZeroNorm
+    DegenerateNorm
+    SingularMatrix
+    InvalidParameter
+}
+
+/// Three-dimensional vector (`f64`, 24 bytes, zero heap allocation).
+@repr(C)
+@derive(Copy, Eq)
+pub struct Vec3 {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+}
+
+pub const Vec3.ZERO: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+pub const Vec3.UNIT_X: Vec3 = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+pub const Vec3.UNIT_Y: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+pub const Vec3.UNIT_Z: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+
+/// Default minimum magnitude threshold for finite normalization guards.
+pub const NORM_EPSILON: f64 = 1.0e-12
+
+/// Construct a `Vec3` from components.
+@inline
+pub fn Vec3.new(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+/// True when all three components are finite IEEE-754 numbers (not NaN, not +/-Inf).
+@inline
+pub fn Vec3.is_finite(v: Vec3) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z)
+}
+
+/// True when every component is strictly zero (`+0.0` or `-0.0`).
+@inline
+pub fn Vec3.is_zero(v: Vec3) -> bool {
+    v.x == 0.0 && v.y == 0.0 && v.z == 0.0
+}
+
+/// Vector addition `a + b`.
+@inline
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+/// Vector subtraction `a - b`.
+@inline
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+/// Component-wise multiplication (Hadamard product). Use `scale` for scalar multiplication.
+@inline
+pub fn Vec3.mul_elem(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+/// Scalar multiplication `v * s`.
+@inline
+pub fn Vec3.scale(v: Vec3, s: f64) -> Vec3 {
+    Vec3 { x: v.x * s, y: v.y * s, z: v.z * s }
+}
+
+/// Negation `-v`.
+@inline
+pub fn Vec3.neg(v: Vec3) -> Vec3 {
+    Vec3 { x: -v.x, y: -v.y, z: -v.z }
+}
+
+/// Dot (inner) product `a · b`.
+@inline
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+/// Right-handed cross product `a × b`.
+@inline
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+/// Squared Euclidean norm `x² + y² + z²`. May overflow/underflow for extreme magnitudes;
+/// prefer `norm` or `try_normalize` when extreme inputs are possible.
+@inline
+pub fn Vec3.norm_sq(v: Vec3) -> f64 {
+    v.x * v.x + v.y * v.y + v.z * v.z
+}
+
+/// Overflow- and underflow-safe Euclidean norm with a fast path for normal finite magnitudes.
+/// Returns `NaN` for non-finite inputs containing `NaN`, or `+Inf` for infinite inputs.
+pub fn Vec3.norm(v: Vec3) -> f64 {
+    let n2 = v.x * v.x + v.y * v.y + v.z * v.z
+    if n2 > 1.0e-200 && n2 < 1.0e200 {
+        return std.f64.sqrt(n2)
+    }
+    if !v.is_finite() {
+        return std.f64.sqrt(n2)
+    }
+    let m = std.f64.max(v.x.abs(), std.f64.max(v.y.abs(), v.z.abs()))
+    if m == 0.0 { return 0.0 }
+    let sx = v.x / m
+    let sy = v.y / m
+    let sz = v.z / m
+    m * std.f64.sqrt(sx * sx + sy * sy + sz * sz)
+}
+
+/// Safely normalize `v` to unit length with a fast path for normal finite magnitudes and
+/// max-component scaling fallback so extreme vectors (e.g. `1e200` / `1e-200`) never overflow
+/// or underflow. `NaN`, `±Inf`, and zero vectors always return an explicit `MathError`.
+pub fn Vec3.try_normalize(v: Vec3) -> Vec3 fails { MathError } {
+    let n2 = v.x * v.x + v.y * v.y + v.z * v.z
+    if n2 > 1.0e-200 && n2 < 1.0e200 {
+        let inv = 1.0 / std.f64.sqrt(n2)
+        return Vec3 { x: v.x * inv, y: v.y * inv, z: v.z * inv }
+    }
+    if !v.is_finite() { fail .NonFiniteInput }
+    let m = std.f64.max(v.x.abs(), std.f64.max(v.y.abs(), v.z.abs()))
+    if m == 0.0 { fail .ZeroNorm }
+    let sx = v.x / m
+    let sy = v.y / m
+    let sz = v.z / m
+    let d = std.f64.sqrt(sx * sx + sy * sy + sz * sz)
+    if !std.f64.is_finite(d) || d == 0.0 { fail .DegenerateNorm }
+    let inv = 1.0 / d
+    let out = Vec3 { x: sx * inv, y: sy * inv, z: sz * inv }
+    if !out.is_finite() { fail .DegenerateNorm }
+    out
+}
+
+/// Safely normalize `v` only when its norm meets or exceeds `min_norm`.
+/// Rejects near-zero vectors where amplification of sensor noise would be unsafe.
+pub fn Vec3.try_normalize_min(v: Vec3, min_norm: f64) -> Vec3 fails { MathError } {
+    if !std.f64.is_finite(min_norm) || min_norm < 0.0 { fail .InvalidParameter }
+    if !v.is_finite() { fail .NonFiniteInput }
+    let m = std.f64.max(v.x.abs(), std.f64.max(v.y.abs(), v.z.abs()))
+    if m == 0.0 { fail .ZeroNorm }
+    let sx = v.x / m
+    let sy = v.y / m
+    let sz = v.z / m
+    let d = std.f64.sqrt(sx * sx + sy * sy + sz * sz)
+    let len = m * d
+    if !std.f64.is_finite(d) || d == 0.0 || !std.f64.is_finite(len) { fail .DegenerateNorm }
+    if len < min_norm { fail .ZeroNorm }
+    let out = Vec3 { x: sx / d, y: sy / d, z: sz / d }
+    if !out.is_finite() { fail .DegenerateNorm }
+    out
+}
+
+/// Component-wise approximate equality with absolute tolerance `eps`.
+/// Always returns `false` if any component or `eps` is non-finite or `eps < 0.0`.
+@inline
+pub fn Vec3.approx_eq(a: Vec3, b: Vec3, eps: f64) -> bool {
+    if !std.f64.is_finite(eps) || eps < 0.0 { return false }
+    if !a.is_finite() || !b.is_finite() { return false }
+    (a.x - b.x).abs() <= eps && (a.y - b.y).abs() <= eps && (a.z - b.z).abs() <= eps
+}

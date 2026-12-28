@@ -1,0 +1,62 @@
+/// Typed flight-control messages carrying monotonic timestamps and explicit validity flags.
+/// No hardware output is enabled in BF-001; `ActuatorCommandInhibited` defaults to inhibited.
+namespace bloodflight.core.messaging
+
+/// Metadata header attached to every deterministic flight message.
+@derive(Copy, Eq)
+pub struct MessageHeader {
+    pub seq: u64 = 0
+    pub timestamp: bloodflight.core.types.Timestamp = bloodflight.core.types.Timestamp.ZERO
+    pub validity: bloodflight.core.types.SampleValidity = .Invalid
+}
+
+/// Raw or calibrated IMU sample in body FRD frame.
+@derive(Copy, Eq)
+pub struct ImuSample {
+    pub header: MessageHeader = MessageHeader {}
+    pub angular_velocity: bloodflight.core.types.AngularVelocity = bloodflight.core.types.AngularVelocity {}
+    pub acceleration: bloodflight.core.types.Acceleration = bloodflight.core.types.Acceleration {}
+    pub temperature_c: f64 = 0.0
+}
+
+/// Barometer sample with SI pressure (Pa) and temperature (°C).
+@derive(Copy, Eq)
+pub struct BaroSample {
+    pub header: MessageHeader = MessageHeader {}
+    pub pressure_pa: f64 = 0.0
+    pub temperature_c: f64 = 0.0
+}
+
+/// Three-axis magnetometer sample in body FRD frame (Gauss).
+@derive(Copy, Eq)
+pub struct MagSample {
+    pub header: MessageHeader = MessageHeader {}
+    pub field_gauss: bloodflight.core.types.Vec3 = bloodflight.core.types.Vec3.ZERO
+}
+
+/// Placeholder actuator command structure for BF-001.
+/// Fail-closed: `inhibited` defaults to `true` and no hardware driver consumes it.
+@derive(Copy, Eq)
+pub struct ActuatorCommandPlaceholder {
+    pub header: MessageHeader = MessageHeader {}
+    pub motors_normalized: [f64; 4] = [0.0; 4]
+    pub inhibited: bool = true
+}
+
+/// True when an `ImuSample` carries valid status and strictly finite sensor measurements.
+@inline
+pub fn ImuSample.is_usable(s: ImuSample) -> bool {
+    s.header.validity is .Valid
+        && s.angular_velocity.is_finite()
+        && s.acceleration.is_finite()
+        && std.f64.is_finite(s.temperature_c)
+}
+
+/// True when a `BaroSample` carries valid status and finite non-negative pressure.
+@inline
+pub fn BaroSample.is_usable(s: BaroSample) -> bool {
+    s.header.validity is .Valid
+        && std.f64.is_finite(s.pressure_pa)
+        && s.pressure_pa >= 0.0
+        && std.f64.is_finite(s.temperature_c)
+}

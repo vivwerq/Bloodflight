@@ -1,0 +1,133 @@
+/// Monotonic timestamp and duration types (microseconds) with explicit wraparound semantics.
+///
+/// Core modules receive `Timestamp` values as inputs rather than querying OS clocks directly,
+/// guaranteeing hardware independence and deterministic host replay.
+namespace bloodflight.core.types
+
+/// Explicit errors for timestamp ordering, arithmetic, and freshness checks.
+@derive(Copy, Eq)
+pub enum TimeError {
+    NonMonotonic
+    Overflow
+    Underflow
+    InvalidPeriod
+}
+
+/// Monotonic timestamp in microseconds (`u64`). Natural rollover is ~584,542 years.
+@repr(transparent)
+@derive(Copy, Eq, Ord, Hash)
+pub struct Timestamp {
+    pub micros: u64 = 0
+}
+
+/// Elapsed duration in microseconds (`u64`).
+@repr(transparent)
+@derive(Copy, Eq, Ord, Hash)
+pub struct Duration {
+    pub micros: u64 = 0
+}
+
+/// Wrapped 32-bit microsecond counter (e.g., STM32 32-bit TIM2/TIM5, rolls over every ~71.6 min).
+@repr(transparent)
+@derive(Copy, Eq, Ord, Hash)
+pub struct Tick32 {
+    pub micros: u32 = 0
+}
+
+pub const Timestamp.ZERO: Timestamp = Timestamp { micros: 0 }
+pub const Duration.ZERO: Duration = Duration { micros: 0 }
+
+/// Construct a monotonic `Timestamp` from microseconds.
+@inline
+pub fn Timestamp.from_us(micros: u64) -> Timestamp {
+    Timestamp { micros }
+}
+
+/// Construct a `Duration` from microseconds.
+@inline
+pub fn Duration.from_us(micros: u64) -> Duration {
+    Duration { micros }
+}
+
+/// Construct a `Duration` from milliseconds with checked overflow protection.
+pub fn Duration.from_ms(millis: u64) -> Duration fails { TimeError } {
+    let us = millis.checked_mul(1000) catch { std.Overflow {} => fail .Overflow }
+    Duration { micros: us }
+}
+
+/// Convert a duration to seconds as `f64`.
+@inline
+pub fn Duration.as_secs_f64(d: Duration) -> f64 {
+    d.micros.to_f64() * 1.0e-6
+}
+
+/// True when `a` is strictly earlier than `b` in linear `u64` ordering.
+@inline
+pub fn Timestamp.is_before(a: Timestamp, b: Timestamp) -> bool {
+    a.micros < b.micros
+}
+
+/// True when `a` is strictly later than `b` in linear `u64` ordering.
+@inline
+pub fn Timestamp.is_after(a: Timestamp, b: Timestamp) -> bool {
+    a.micros > b.micros
+}
+
+/// Checked elapsed duration `later - earlier`.
+/// Fails with `TimeError.NonMonotonic` if `later < earlier`.
+pub fn Timestamp.checked_elapsed(later: Timestamp, earlier: Timestamp) -> Duration fails { TimeError } {
+    if later.micros < earlier.micros { fail .NonMonotonic }
+    Duration { micros: later.micros - earlier.micros }
+}
+
+/// Wrapping elapsed duration `later - earlier` modulo `2^64`.
+/// Valid only when the true interval is known to be `< 2^63` microseconds.
+@inline
+pub fn Timestamp.wrapping_elapsed(later: Timestamp, earlier: Timestamp) -> Duration {
+    Duration { micros: later.micros.wrapping_sub(earlier.micros) }
+}
+
+/// Checked forward advance `t + d`.
+/// Fails with `TimeError.Overflow` if the sum exceeds `std.u64.MAX`.
+pub fn Timestamp.checked_add(t: Timestamp, d: Duration) -> Timestamp fails { TimeError } {
+    let next = t.micros.checked_add(d.micros) catch { std.Overflow {} => fail .Overflow }
+    Timestamp { micros: next }
+}
+
+/// Wrapping forward advance `t + d` modulo `2^64` (useful for wraparound boundary tests).
+@inline
+pub fn Timestamp.wrapping_add(t: Timestamp, d: Duration) -> Timestamp {
+    Timestamp { micros: t.micros.wrapping_add(d.micros) }
+}
+
+/// True when `sample_ts` is no older than `max_age` relative to `now`.
+/// Fails with `TimeError.NonMonotonic` if `sample_ts` is in the future relative to `now`.
+pub fn Timestamp.is_fresh(sample_ts: Timestamp, now: Timestamp, max_age: Duration) -> bool fails { TimeError } {
+    let age = now.checked_elapsed(sample_ts)?
+    age.micros <= max_age.micros
+}
+
+/// Half-range modular ordering for wrapping 32-bit hardware timers (`Tick32`).
+/// Returns `true` when `later` is ahead of `earlier` by `(0, 2^31)` microseconds.
+@inline
+pub fn Tick32.is_after_wrapping(later: Tick32, earlier: Tick32) -> bool {
+    let diff: u32 = later.micros.wrapping_sub(earlier.micros)
+    diff != 0 && diff < 0x8000_0000
+}
+
+/// Wrapping elapsed duration between two 32-bit hardware timer ticks (modulo `2^32`).
+@inline
+pub fn Tick32.wrapping_elapsed(later: Tick32, earlier: Tick32) -> Duration {
+    let diff: u32 = later.micros.wrapping_sub(earlier.micros)
+    Duration { micros: diff.to_u64() }
+}
+
+/// Extend a wrapping 32-bit hardware timer tick into monotonic 64-bit time given the
+/// previous 64-bit timestamp. Rejects backward deltas exceeding half the 32-bit range.
+pub fn Tick32.extend_monotonic(prev: Timestamp, tick: Tick32) -> Timestamp fails { TimeError } {
+    let prev_lo: u32 = (prev.micros & 0xffff_ffff).to_u32()
+    let delta: u32 = tick.micros.wrapping_sub(prev_lo)
+    if delta >= 0x8000_0000 { fail .NonMonotonic }
+    let next = prev.micros.checked_add(delta.to_u64()) catch { std.Overflow {} => fail .Overflow }
+    Timestamp { micros: next }
+}

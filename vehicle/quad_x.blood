@@ -1,0 +1,59 @@
+/// Quad-X airframe geometry and physical parameters (BF-004).
+///
+/// Motor numbering (body FRD frame, PX4-compatible Quad-X):
+/// - `M0` (Motor 1): Front-Right (`+X, +Y`), spins CCW (viewed from above, `+Z` body reaction torque)
+/// - `M1` (Motor 2): Rear-Left   (`-X, -Y`), spins CCW (`+Z` body reaction torque)
+/// - `M2` (Motor 3): Front-Left  (`+X, -Y`), spins CW  (`-Z` body reaction torque)
+/// - `M3` (Motor 4): Rear-Right  (`-X, +Y`), spins CW  (`-Z` body reaction torque)
+namespace bloodflight.vehicle
+
+/// Physical parameters of a Quad-X multirotor used by control allocation and simulation.
+@derive(Copy, Eq)
+pub struct QuadXParams {
+    pub mass_kg: f64 = 1.2
+    pub arm_length_m: f64 = 0.225
+    pub ixx_kg_m2: f64 = 0.012
+    pub iyy_kg_m2: f64 = 0.012
+    pub izz_kg_m2: f64 = 0.022
+    pub max_thrust_per_motor_n: f64 = 7.5
+    pub yaw_drag_ratio_m: f64 = 0.016 // torque_z / thrust per motor (m)
+    pub motor_tau_s: f64 = 0.025      // first-order ESC+motor time constant (s)
+}
+
+/// Normalized body wrench command produced by the rate controller before mixing.
+/// Thrust is `[0, 1]`, roll/pitch/yaw torque commands are typically `[-1, 1]`.
+@derive(Copy, Eq)
+pub struct BodyWrenchCommand {
+    pub roll: f64 = 0.0
+    pub pitch: f64 = 0.0
+    pub yaw: f64 = 0.0
+    pub thrust: f64 = 0.0
+}
+
+/// Hover normalized thrust per motor (`mass * g / (4 * max_thrust_per_motor)`).
+pub fn QuadXParams.hover_throttle(p: QuadXParams) -> f64 {
+    (p.mass_kg * bloodflight.core.types.GRAVITY_M_S2) / (4.0 * p.max_thrust_per_motor_n)
+}
+
+/// True when all physical parameters are finite and strictly positive.
+pub fn QuadXParams.is_valid(p: QuadXParams) -> bool {
+    std.f64.is_finite(p.mass_kg) && p.mass_kg > 0.0
+        && std.f64.is_finite(p.arm_length_m) && p.arm_length_m > 0.0
+        && std.f64.is_finite(p.ixx_kg_m2) && p.ixx_kg_m2 > 0.0
+        && std.f64.is_finite(p.iyy_kg_m2) && p.iyy_kg_m2 > 0.0
+        && std.f64.is_finite(p.izz_kg_m2) && p.izz_kg_m2 > 0.0
+        && std.f64.is_finite(p.max_thrust_per_motor_n) && p.max_thrust_per_motor_n > 0.0
+        && std.f64.is_finite(p.yaw_drag_ratio_m) && p.yaw_drag_ratio_m > 0.0
+        && std.f64.is_finite(p.motor_tau_s) && p.motor_tau_s > 0.0
+}
+
+/// Per-motor arm coordinates in FRD (`(x_m, y_m, yaw_sign)`) where `yaw_sign = +1` for CCW.
+pub fn QuadXParams.motor_geometry(p: QuadXParams, idx: u64) -> (f64, f64, f64) {
+    let d = p.arm_length_m * 0.707_106_781_186_547_6 // 1 / sqrt(2)
+    match idx {
+        0 => (d, d, 1.0)    // FR, CCW -> +yaw
+        1 => (-d, -d, 1.0)  // RL, CCW -> +yaw
+        2 => (d, -d, -1.0)  // FL, CW  -> -yaw
+        _ => (-d, d, -1.0)  // RR, CW  -> -yaw
+    }
+}

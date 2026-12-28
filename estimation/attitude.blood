@@ -1,0 +1,105 @@
+/// Attitude representation, health classification, and safe Euler angle extraction (BF-003).
+/// Orientation maps body FRD frame to world NED frame using Hamilton quaternions `(w, x, y, z)`.
+namespace bloodflight.estimation
+
+/// Explicit health status reported by the attitude estimator.
+@derive(Copy, Eq)
+pub enum EstimatorHealth {
+    Uninitialized
+    Healthy
+    DegradedAccelRejected
+    Faulted
+}
+
+/// Explicit estimator error variants.
+@derive(Copy, Eq)
+pub enum EstimatorError {
+    InvalidConfig
+    InvalidSample
+    InvalidDt
+    Diverged
+}
+
+/// Tait-Bryan ZYX Euler angles (roll `phi`, pitch `theta`, yaw `psi`) in radians.
+@derive(Copy, Eq)
+pub struct EulerAngles {
+    pub roll_rad: f64 = 0.0
+    pub pitch_rad: f64 = 0.0
+    pub yaw_rad: f64 = 0.0
+}
+
+/// Published attitude state estimate with timestamp, health, and innovation metric.
+@derive(Copy, Eq)
+pub struct AttitudeEstimate {
+    pub orientation: bloodflight.core.types.Quaternion = bloodflight.core.types.Quaternion.IDENTITY
+    pub body_rate: bloodflight.core.types.AngularVelocity = bloodflight.core.types.AngularVelocity {}
+    pub timestamp: bloodflight.core.types.Timestamp = bloodflight.core.types.Timestamp.ZERO
+    pub health: EstimatorHealth = .Uninitialized
+    pub accel_innovation_rad: f64 = 0.0
+    pub consecutive_faults: u64 = 0
+}
+
+/// Extract ZYX Euler angles `(roll, pitch, yaw)` in radians from a unit quaternion (FRD -> NED).
+/// Clamps `sin(pitch)` into `[-1, 1]` to prevent `NaN` from floating-point overshoot at ±90°.
+pub fn euler_from_quaternion(
+    q: bloodflight.core.types.Quaternion,
+) -> EulerAngles fails { bloodflight.core.types.MathError } {
+    let u = q.try_normalize()?
+    // Roll (x-axis rotation)
+    let sinr_cosp = 2.0 * (u.w * u.x + u.y * u.z)
+    let cosr_cosp = 1.0 - 2.0 * (u.x * u.x + u.y * u.y)
+    let roll = std.f64.atan2(sinr_cosp, cosr_cosp)
+
+    // Pitch (y-axis rotation) with clamp against gimbal-lock overshoot
+    let sinp_raw = 2.0 * (u.w * u.y - u.z * u.x)
+    let sinp = bloodflight.core.math.clamp_f64(sinp_raw, -1.0, 1.0)?
+    let pitch = std.f64.asin(sinp)
+
+    // Yaw (z-axis rotation)
+    let siny_cosp = 2.0 * (u.w * u.z + u.x * u.y)
+    let cosy_cosp = 1.0 - 2.0 * (u.y * u.y + u.z * u.z)
+    let yaw = std.f64.atan2(siny_cosp, cosy_cosp)
+
+    EulerAngles { roll_rad: roll, pitch_rad: pitch, yaw_rad: yaw }
+}
+
+/// Build a unit quaternion (body FRD -> world NED) from ZYX Euler angles `(roll, pitch, yaw)`.
+pub fn quaternion_from_euler(
+    roll_rad: f64,
+    pitch_rad: f64,
+    yaw_rad: f64,
+) -> bloodflight.core.types.Quaternion fails { bloodflight.core.types.MathError } {
+    if !std.f64.is_finite(roll_rad) || !std.f64.is_finite(pitch_rad) || !std.f64.is_finite(yaw_rad) {
+        fail .NonFiniteInput
+    }
+    let cr = std.f64.cos(roll_rad * 0.5)
+    let sr = std.f64.sin(roll_rad * 0.5)
+    let cp = std.f64.cos(pitch_rad * 0.5)
+    let sp = std.f64.sin(pitch_rad * 0.5)
+    let cy = std.f64.cos(yaw_rad * 0.5)
+    let sy = std.f64.sin(yaw_rad * 0.5)
+    let raw = bloodflight.core.types.Quaternion {
+        w: cr * cp * cy + sr * sp * sy,
+        x: sr * cp * cy - cr * sp * sy,
+        y: cr * sp * cy + sr * cp * sy,
+        z: cr * cp * sy - sr * sp * cy,
+    }
+    raw.try_normalize()?
+}
+
+/// Shortest-angle wrap into `(-pi, pi]` radians.
+pub fn wrap_angle_pi(angle_rad: f64) -> f64 fails { bloodflight.core.types.MathError } {
+    if !std.f64.is_finite(angle_rad) { fail .NonFiniteInput }
+    let two_pi = 2.0 * std.f64.PI
+    let a = angle_rad
+    // Bounded modulo reduction safe for finite flight angles
+    let k = (a / two_pi).trunc()
+    let r = a - k * two_pi
+    if r > std.f64.PI {
+        r - two_pi
+    } else if r <= -std.f64.PI {
+        r + two_pi
+    } else {
+        r
+    }
+}

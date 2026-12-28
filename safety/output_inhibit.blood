@@ -1,0 +1,46 @@
+/// Sole output-inhibit gate between desired control commands and actuators (BF-005).
+/// Fail-closed: any state other than `Armed` with `FailsafeReason.None`, or any non-finite
+/// or out-of-range motor value, produces zeroed motors and `inhibited = true`.
+namespace bloodflight.safety
+
+/// Safety-gated actuator command authorized for output (or inhibited to zero).
+@derive(Copy, Eq)
+pub struct AuthorizedActuatorOutput {
+    pub motors: [f64; 4] = [0.0; 4]
+    pub inhibited: bool = true
+    pub reason: FailsafeReason = .NotArmed
+}
+
+/// Enforce fail-closed output inhibition on `desired`.
+pub fn apply_output_inhibit(
+    state: ArmingState,
+    active_failsafe: FailsafeReason,
+    desired: bloodflight.control.DesiredMotorCommands,
+) -> AuthorizedActuatorOutput {
+    if !(state is .Armed) {
+        let r = if active_failsafe is .None { FailsafeReason.NotArmed } else { active_failsafe }
+        return AuthorizedActuatorOutput { motors: [0.0; 4], inhibited: true, reason: r }
+    }
+    if !(active_failsafe is .None) {
+        return AuthorizedActuatorOutput {
+            motors: [0.0; 4],
+            inhibited: true,
+            reason: active_failsafe,
+        }
+    }
+    for i in 0..4 {
+        let m = desired.motors[i]
+        if !std.f64.is_finite(m) || m < 0.0 || m > 1.0 {
+            return AuthorizedActuatorOutput {
+                motors: [0.0; 4],
+                inhibited: true,
+                reason: .InvalidMotorOutput,
+            }
+        }
+    }
+    AuthorizedActuatorOutput {
+        motors: desired.motors,
+        inhibited: false,
+        reason: .None,
+    }
+}

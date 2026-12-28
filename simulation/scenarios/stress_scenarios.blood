@@ -1,0 +1,56 @@
+/// Deterministic seeded PRNG and IMU noise/bias/vibration injection for BF-006 stress tests.
+/// Zero OS randomness (`caps: []`); every scenario replays identically from its seed.
+namespace bloodflight.simulation
+
+/// Deterministic SplitMix64 generator state.
+@derive(Copy, Eq)
+pub struct DetRng {
+    pub state: u64 = 0x9e37_79b9_7f4a_7c15
+}
+
+/// Produce the next pseudo-random `u64` deterministically.
+pub fn DetRng.next_u64(mut rng: DetRng) -> u64 {
+    rng.state = rng.state.wrapping_add(0x9e37_79b9_7f4a_7c15)
+    let z = rng.state
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+    z ^ (z >> 31)
+}
+
+/// Return a uniform `f64` in `[-1.0, 1.0]`.
+pub fn DetRng.next_signed_unit(mut rng: DetRng) -> f64 {
+    // Use top 53 bits mapped to [0, 1), then shift to [-1, 1).
+    let r = (rng.next_u64() >> 11).to_f64() * (1.0 / 9007199254740992.0)
+    r * 2.0 - 1.0
+}
+
+/// Perturb an ideal IMU sample with bounded uniform gyro/accel noise and constant biases.
+pub fn add_imu_noise(
+    sample: bloodflight.core.messaging.ImuSample,
+    mut rng: DetRng,
+    gyro_noise_amp: f64,
+    accel_noise_amp: f64,
+    gyro_bias: bloodflight.core.types.Vec3,
+    accel_bias: bloodflight.core.types.Vec3,
+) -> bloodflight.core.messaging.ImuSample {
+    let gn = bloodflight.core.types.Vec3.new(
+        rng.next_signed_unit() * gyro_noise_amp,
+        rng.next_signed_unit() * gyro_noise_amp,
+        rng.next_signed_unit() * gyro_noise_amp,
+    )
+    let an = bloodflight.core.types.Vec3.new(
+        rng.next_signed_unit() * accel_noise_amp,
+        rng.next_signed_unit() * accel_noise_amp,
+        rng.next_signed_unit() * accel_noise_amp,
+    )
+    bloodflight.core.messaging.ImuSample {
+        header: sample.header,
+        angular_velocity: bloodflight.core.types.AngularVelocity {
+            rad_per_sec: sample.angular_velocity.rad_per_sec.add(gyro_bias).add(gn),
+        },
+        acceleration: bloodflight.core.types.Acceleration {
+            m_per_s2: sample.acceleration.m_per_s2.add(accel_bias).add(an),
+        },
+        temperature_c: sample.temperature_c,
+    }
+}

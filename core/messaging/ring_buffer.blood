@@ -1,0 +1,137 @@
+/// Zero-allocation, fixed-capacity FIFO ring buffers with explicit capacity and failure behavior.
+///
+/// Capacity is fixed at compile time (`RING_CAPACITY = 32`) backed by inline fixed arrays so
+/// pushing and popping never allocate on the heap or block.
+namespace bloodflight.core.messaging
+
+/// Compile-time fixed capacity for `ImuRingBuffer` (power of two for fast wraparound masking).
+pub const RING_CAPACITY: u64 = 32
+priv const RING_MASK: u64 = 31
+
+/// Explicit policy when pushing into a full ring buffer.
+@derive(Copy, Eq)
+pub enum PushPolicy {
+    RejectWhenFull
+    OverwriteOldest
+}
+
+/// Explicit failure variants for bounded ring-buffer operations.
+@derive(Copy, Eq)
+pub enum RingError {
+    Full
+    Empty
+}
+
+/// Outcome returned when `push_with_policy` succeeds.
+@derive(Copy, Eq)
+pub enum PushOutcome {
+    Stored
+    OverwroteOldest
+}
+
+/// Fixed-capacity ring buffer storing `ImuSample` values inline (zero heap allocation).
+/// Intentionally non-`Copy` (2,592 bytes) so callers borrow or pass `mut` instead of copying on stack.
+@derive(Eq)
+pub struct ImuRingBuffer {
+    slots: [ImuSample; 32] = [ImuSample {}; 32]
+    head: u64 = 0
+    tail: u64 = 0
+    count: u64 = 0
+    dropped: u64 = 0
+}
+
+/// Construct an empty `ImuRingBuffer`.
+pub fn ImuRingBuffer.new() -> ImuRingBuffer {
+    ImuRingBuffer {}
+}
+
+/// Compile-time capacity of the buffer (`32`).
+@inline
+pub fn ImuRingBuffer.capacity(rb: ImuRingBuffer) -> u64 {
+    let _ = rb
+    RING_CAPACITY
+}
+
+/// Number of samples currently stored (`0..=RING_CAPACITY`).
+@inline
+pub fn ImuRingBuffer.len(rb: ImuRingBuffer) -> u64 {
+    rb.count
+}
+
+/// True when the buffer holds no samples.
+@inline
+pub fn ImuRingBuffer.is_empty(rb: ImuRingBuffer) -> bool {
+    rb.count == 0
+}
+
+/// True when the buffer is at full capacity (`32`).
+@inline
+pub fn ImuRingBuffer.is_full(rb: ImuRingBuffer) -> bool {
+    rb.count == RING_CAPACITY
+}
+
+/// Total number of samples rejected or overwritten because the buffer was full.
+@inline
+pub fn ImuRingBuffer.dropped_count(rb: ImuRingBuffer) -> u64 {
+    rb.dropped
+}
+
+/// Reset the buffer to empty and clear the dropped-sample counter.
+pub fn ImuRingBuffer.clear(mut rb: ImuRingBuffer) {
+    rb.head = 0
+    rb.tail = 0
+    rb.count = 0
+    rb.dropped = 0
+}
+
+/// Push `sample` according to `policy`.
+/// - `RejectWhenFull`: increments `dropped` and fails with `RingError.Full`.
+/// - `OverwriteOldest`: replaces the oldest slot, advances `head`, increments `dropped`,
+///   and returns `PushOutcome.OverwroteOldest`.
+pub fn ImuRingBuffer.push(
+    mut rb: ImuRingBuffer,
+    sample: ImuSample,
+    policy: PushPolicy,
+) -> PushOutcome fails { RingError } {
+    if rb.count == RING_CAPACITY {
+        match policy {
+            .RejectWhenFull => {
+                rb.dropped += 1
+                fail .Full
+            }
+            .OverwriteOldest => {
+                rb.slots[rb.tail & RING_MASK] = sample
+                rb.tail = rb.tail.wrapping_add(1) & RING_MASK
+                rb.head = rb.head.wrapping_add(1) & RING_MASK
+                rb.dropped += 1
+                return .OverwroteOldest
+            }
+        }
+    }
+    rb.slots[rb.tail & RING_MASK] = sample
+    rb.tail = rb.tail.wrapping_add(1) & RING_MASK
+    rb.count += 1
+    .Stored
+}
+
+/// Pop the oldest sample in FIFO order. Fails with `RingError.Empty` if empty.
+pub fn ImuRingBuffer.pop(mut rb: ImuRingBuffer) -> ImuSample fails { RingError } {
+    if rb.count == 0 { fail .Empty }
+    let sample = rb.slots[rb.head & RING_MASK]
+    rb.head = rb.head.wrapping_add(1) & RING_MASK
+    rb.count -= 1
+    sample
+}
+
+/// Inspect the oldest sample without removing it. Returns `.None` when empty.
+pub fn ImuRingBuffer.peek_oldest(rb: ImuRingBuffer) -> Option<ImuSample> {
+    if rb.count == 0 { return .None }
+    .Some(rb.slots[rb.head])
+}
+
+/// Inspect the newest sample without removing it. Returns `.None` when empty.
+pub fn ImuRingBuffer.peek_latest(rb: ImuRingBuffer) -> Option<ImuSample> {
+    if rb.count == 0 { return .None }
+    let idx = if rb.tail == 0 { RING_CAPACITY - 1 } else { rb.tail - 1 }
+    .Some(rb.slots[idx])
+}

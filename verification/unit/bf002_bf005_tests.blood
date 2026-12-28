@@ -1,0 +1,192 @@
+/// Unit and state-machine verification tests for BF-002 (sensors/calibration),
+/// BF-003 (estimator), BF-004 (controllers/mixer), and BF-005 (safety supervisor).
+namespace bloodflight.verification.unit
+
+test "imu validation and stationary gyro bias calibration" {
+    let spec = bloodflight.drivers.ImuSpec {}
+    let t0 = bloodflight.core.types.Timestamp.from_us(10_000)
+    let sample = bloodflight.core.messaging.ImuSample {
+        header: bloodflight.core.messaging.MessageHeader {
+            seq: 1,
+            timestamp: t0,
+            validity: .Valid,
+        },
+        angular_velocity: bloodflight.core.types.AngularVelocity.from_rad_per_sec(0.02, -0.01, 0.005),
+        acceleration: bloodflight.core.types.Acceleration.from_m_per_s2(
+            0.0,
+            0.0,
+            -bloodflight.core.types.GRAVITY_M_S2,
+        ),
+        temperature_c: 25.0,
+    }
+
+    bloodflight.drivers.validate_imu_sample(sample, spec, bloodflight.core.types.Timestamp.ZERO, false, t0)?
+
+    // Stale rejected
+    let stale_now = bloodflight.core.types.Timestamp.from_us(20_000)
+    assert (try bloodflight.drivers.validate_imu_sample(sample, spec, bloodflight.core.types.Timestamp.ZERO, false, stale_now)) is .Err(.StaleSample)
+
+    // Non-monotonic rejected
+    assert (try bloodflight.drivers.validate_imu_sample(sample, spec, t0, true, t0)) is .Err(.NonMonotonicTimestamp)
+
+    // Over-range gyro rejected
+    let fast = bloodflight.core.messaging.ImuSample {
+        angular_velocity: bloodflight.core.types.AngularVelocity.from_rad_per_sec(50.0, 0.0, 0.0),
+        ..sample
+    }
+    assert (try bloodflight.drivers.validate_imu_sample(fast, spec, bloodflight.core.types.Timestamp.ZERO, false, t0)) is .Err(.OutOfRange)
+
+    // Stationary bias estimation rejects motion then converges
+    let est = bloodflight.estimation.GyroBiasEstimator.new(10, 0.08)?
+    assert !(est.push(sample)?)
+    let moving = bloodflight.core.messaging.ImuSample {
+        angular_velocity: bloodflight.core.types.AngularVelocity.from_rad_per_sec(0.5, 0.0, 0.0),
+        ..sample
+    }
+    assert !(est.push(moving)?)
+    assert (try est.bias()) is .Err(.NotConverged)
+
+    for _ in 0..10 {
+        let _ = est.push(sample)?
+    }
+    let bias = est.bias()?
+    assert bias.approx_eq(bloodflight.core.types.Vec3.new(0.02, -0.01, 0.005), 1.0e-12)
+
+    let cal = bloodflight.estimation.ImuCalibration { gyro_bias: bias }
+    let corrected = bloodflight.estimation.apply_imu_calibration(sample, cal)?
+    assert corrected.angular_velocity.rad_per_sec.approx_eq(bloodflight.core.types.Vec3.ZERO, 1.0e-12)
+}
+
+test "euler round trips and complementary filter tilt convergence plus high-g gating" {
+    let q = bloodflight.estimation.quaternion_from_euler(0.25, -0.18, 0.9)?
+    let eu = bloodflight.estimation.euler_from_quaternion(q)?
+    assert (eu.roll_rad - 0.25).abs() <= 1.0e-12
+    assert (eu.pitch_rad + 0.18).abs() <= 1.0e-12
+    assert (eu.yaw_rad - 0.9).abs() <= 1.0e-12
+
+    // Filter initialized level, fed specific force of a drone rolled +0.3 rad (right wing down).
+    let roll_true = 0.3
+    let q_true = bloodflight.estimation.quaternion_from_euler(roll_true, 0.0, 0.0)?
+    let accel_body = q_true.try_inverse_rotate_vec3(
+        bloodflight.core.types.Vec3.new(0.0, 0.0, -bloodflight.core.types.GRAVITY_M_S2),
+    )?
+
+    let filter = bloodflight.estimation.ComplementaryFilter.new(bloodflight.estimation.ComplementaryConfig {})?
+    let t0 = bloodflight.core.types.Timestamp.from_us(1_000)
+    let level_imu = bloodflight.core.messaging.ImuSample {
+        header: bloodflight.core.messaging.MessageHeader { seq: 0, timestamp: t0, validity: .Valid },
+        acceleration: bloodflight.core.types.Acceleration.from_m_per_s2(
+            0.0, 0.0, -bloodflight.core.types.GRAVITY_M_S2,
+        ),
+    }
+    let _ = filter.init_from_accel(level_imu)?
+
+    let ts = t0
+    for i in 1..=2500 {
+        ts = ts.wrapping_add(bloodflight.core.types.Duration.from_us(1_000))
+        let imu = bloodflight.core.messaging.ImuSample {
+            header: bloodflight.core.messaging.MessageHeader { seq: i, timestamp: ts, validity: .Valid },
+            acceleration: bloodflight.core.types.Acceleration { m_per_s2: accel_body },
+        }
+        let _ = filter.update(imu, 0.001)?
+    }
+    let eu_est = bloodflight.estimation.euler_from_quaternion(filter.orientation)?
+    assert (eu_est.roll_rad - roll_true).abs() <= 0.02
+
+    // High-G spike (>1.35g) is rejected from accel correction (DegradedAccelRejected)
+    let spike = bloodflight.core.messaging.ImuSample {
+        header: bloodflight.core.messaging.MessageHeader {
+            seq: 9999,
+            timestamp: ts.wrapping_add(bloodflight.core.types.Duration.from_us(1_000)),
+            validity: .Valid,
+        },
+        acceleration: bloodflight.core.types.Acceleration.from_g(0.0, 0.0, -5.0),
+    }
+    let est_spike = filter.update(spike, 0.001)?
+    assert est_spike.health is .DegradedAccelRejected
+}
+
+test "rate pid, attitude controller, and quad-x mixer desaturation" {
+    let att_cfg = bloodflight.control.AttitudeControllerConfig {}
+    let cur = bloodflight.core.types.Quaternion.IDENTITY
+    let tgt = bloodflight.control.target_quaternion_from_sticks(att_cfg, 10.0, 0.0, 0.0)?
+    let eu_tgt = bloodflight.estimation.euler_from_quaternion(tgt)?
+    assert (eu_tgt.roll_rad - att_cfg.max_tilt_rad).abs() <= 1.0e-12
+
+    let rate_sp = bloodflight.control.compute_attitude_rate_setpoint(att_cfg, cur, tgt, 0.0)?
+    assert rate_sp.rad_per_sec.x > 0.0
+
+    let pid = bloodflight.control.RateController.new(bloodflight.control.RateControllerConfig {})?
+    let wrench = pid.update(rate_sp, bloodflight.core.types.AngularVelocity {}, 0.4, 0.001, true)?
+    assert wrench.roll > 0.0
+
+    // Mixer signs: +roll increases M1 (RL) & M2 (FL), decreases M0 (FR) & M3 (RR)
+    let mixed = bloodflight.control.allocate_quad_x(bloodflight.vehicle.BodyWrenchCommand {
+        roll: 0.1, pitch: 0.0, yaw: 0.0, thrust: 0.5,
+    })?
+    assert !mixed.saturated
+    assert mixed.motors[1] > mixed.motors[0]
+    assert mixed.motors[2] > mixed.motors[3]
+
+    // Desaturation keeps outputs strictly inside [0, 1] and preserves roll differential
+    let sat = bloodflight.control.allocate_quad_x(bloodflight.vehicle.BodyWrenchCommand {
+        roll: 0.3, pitch: 0.0, yaw: 0.0, thrust: 0.95,
+    })?
+    assert sat.saturated
+    for i in 0..4 {
+        assert sat.motors[i] >= 0.0 && sat.motors[i] <= 1.0
+    }
+    assert sat.motors[1] > sat.motors[0]
+}
+
+test "safety supervisor fail-closed transitions, latching, and output inhibit" {
+    let sup = bloodflight.safety.SafetySupervisor {}
+    assert sup.state is .Disarmed
+
+    let desired = bloodflight.control.DesiredMotorCommands { motors: [0.5; 4], saturated: false }
+    let out0 = sup.gate_outputs(desired)
+    assert out0.inhibited && out0.motors[0] == 0.0
+
+    let healthy = bloodflight.safety.HealthSnapshot {
+        imu_valid: true,
+        imu_fresh: true,
+        estimator_healthy: true,
+        rc_fresh: true,
+        watchdog_ok: true,
+        kill_switch: false,
+        arm_requested: true,
+        throttle_low: true,
+    }
+
+    // Disarmed -> PreArmCheck -> Armed (two clean steps)
+    sup.step(healthy)
+    assert sup.state is .PreArmCheck
+    sup.step(healthy)
+    assert sup.state is .Armed
+
+    let armed_out = sup.gate_outputs(desired)
+    assert !armed_out.inhibited && armed_out.motors[0] == 0.5
+
+    // NaN motor output while armed immediately trips FaultLocked and zeroes all 4 motors
+    let nan_cmd = bloodflight.control.DesiredMotorCommands { motors: [0.4, std.f64.NAN, 0.4, 0.4], saturated: false }
+    let nan_out = sup.gate_outputs(nan_cmd)
+    assert nan_out.inhibited && nan_out.reason is .InvalidMotorOutput
+    assert nan_out.motors[0] == 0.0 && nan_out.motors[1] == 0.0
+    assert sup.state is .FaultLocked
+
+    // Clearing fault while arm switch stays high must NOT auto-rearm
+    sup.step(healthy)
+    assert sup.state is .FaultLocked
+
+    // Lowering arm switch with all faults clear returns to Disarmed
+    let disarmed_h = bloodflight.safety.HealthSnapshot { arm_requested: false, ..healthy }
+    sup.step(disarmed_h)
+    assert sup.state is .Disarmed
+
+    // Kill switch overrides everything even if otherwise healthy
+    let kill_h = bloodflight.safety.HealthSnapshot { kill_switch: true, ..healthy }
+    sup.step(kill_h)
+    assert sup.state is .FaultLocked && sup.latched_reason is .KillSwitch
+    let kill_out = sup.gate_outputs(desired)
+    assert kill_out.inhibited && kill_out.motors[2] == 0.0
+}

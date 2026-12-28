@@ -1,0 +1,23 @@
+/// Arming state machine definitions (BF-005).
+/// Fail-closed default is `Disarmed`; `Armed` is reachable only after every pre-arm invariant holds.
+namespace bloodflight.safety
+
+/// Discrete arming states for the independent safety supervisor.
+@derive(Copy, Eq, Hash)
+pub enum ArmingState {
+    Disarmed
+    PreArmCheck
+    Armed
+    FaultLocked
+}
+
+/// True when every condition required to enter `Armed` holds simultaneously.
+pub fn pre_arm_ready(h: HealthSnapshot) -> bool {
+    h.imu_valid
+        && h.imu_fresh
+        && h.estimator_healthy
+        && h.rc_fresh
+        && h.watchdog_ok
+        && !h.kill_switch
+        && h.throttle_low
+}

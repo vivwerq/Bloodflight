@@ -1,0 +1,74 @@
+/// Quad-X control allocation (mixer) with roll/pitch-preserving desaturation (BF-004).
+/// Produces *desired* motor demands only; `safety/output_inhibit.blood` independently gates output.
+namespace bloodflight.control
+
+/// Desired normalized motor outputs `[0.0, 1.0]` computed by the mixer (NOT yet safety-gated).
+@derive(Copy, Eq)
+pub struct DesiredMotorCommands {
+    pub motors: [f64; 4] = [0.0; 4]
+    pub saturated: bool = false
+}
+
+/// Mix a normalized `BodyWrenchCommand` onto the 4 Quad-X motors:
+/// - `M0` (FR, CCW): `T - roll + pitch + yaw`
+/// - `M1` (RL, CCW): `T + roll - pitch + yaw`
+/// - `M2` (FL, CW):  `T + roll + pitch - yaw`
+/// - `M3` (RR, CW):  `T - roll - pitch - yaw`
+///
+/// Desaturation shifts collective thrust down/up when a motor exceeds `[0, 1]` and scales
+/// differentially only if peak-to-peak span exceeds `1.0`, preserving attitude authority.
+pub fn allocate_quad_x(
+    cmd: bloodflight.vehicle.BodyWrenchCommand,
+) -> DesiredMotorCommands fails { ControlError } {
+    if !std.f64.is_finite(cmd.roll)
+        || !std.f64.is_finite(cmd.pitch)
+        || !std.f64.is_finite(cmd.yaw)
+        || !std.f64.is_finite(cmd.thrust)
+    {
+        fail .NonFiniteInput
+    }
+    let t = if cmd.thrust < 0.0 { 0.0 } else if cmd.thrust > 1.0 { 1.0 } else { cmd.thrust }
+
+    let m0 = t - cmd.roll + cmd.pitch + cmd.yaw
+    let m1 = t + cmd.roll - cmd.pitch + cmd.yaw
+    let m2 = t + cmd.roll + cmd.pitch - cmd.yaw
+    let m3 = t - cmd.roll - cmd.pitch - cmd.yaw
+
+    let min_v = std.f64.min(std.f64.min(m0, m1), std.f64.min(m2, m3))
+    let max_v = std.f64.max(std.f64.max(m0, m1), std.f64.max(m2, m3))
+    let span = max_v - min_v
+    let saturated = min_v < 0.0 || max_v > 1.0
+
+    // Scale differential commands down only when total span exceeds actuator range [0, 1].
+    let scale = if span > 1.0 { 1.0 / span } else { 1.0 }
+    let r = cmd.roll * scale
+    let p = cmd.pitch * scale
+    let y = cmd.yaw * scale
+
+    let s0 = t - r + p + y
+    let s1 = t + r - p + y
+    let s2 = t + r + p - y
+    let s3 = t - r - p - y
+
+    let smin = std.f64.min(std.f64.min(s0, s1), std.f64.min(s2, s3))
+    let smax = std.f64.max(std.f64.max(s0, s1), std.f64.max(s2, s3))
+
+    let shift = if smin < 0.0 {
+        -smin
+    } else if smax > 1.0 {
+        1.0 - smax
+    } else {
+        0.0
+    }
+
+    let c0 = clamp_unit(s0 + shift)
+    let c1 = clamp_unit(s1 + shift)
+    let c2 = clamp_unit(s2 + shift)
+    let c3 = clamp_unit(s3 + shift)
+
+    DesiredMotorCommands { motors: [c0, c1, c2, c3], saturated }
+}
+
+priv fn clamp_unit(x: f64) -> f64 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}

@@ -1,0 +1,110 @@
+/// Verification tests for 6-state attitude ESKF and deterministic noisy closed-loop stress flight.
+namespace bloodflight.verification.unit
+
+test "attitude ekf converges from tilt, estimates gyro bias, and gates high-g spikes" {
+    let ekf = bloodflight.estimation.AttitudeEkf.new(bloodflight.estimation.EkfConfig {})?
+    let t0 = bloodflight.core.types.Timestamp.from_us(1_000)
+    let level = bloodflight.core.messaging.ImuSample {
+        header: bloodflight.core.messaging.MessageHeader { seq: 0, timestamp: t0, validity: .Valid },
+        acceleration: bloodflight.core.types.Acceleration.from_g(0.0, 0.0, -1.0),
+    }
+    let _ = ekf.init_from_accel(level)?
+
+    let roll_true = 0.28
+    let q_true = bloodflight.estimation.quaternion_from_euler(roll_true, -0.15, 0.0)?
+    let accel_body = q_true.try_inverse_rotate_vec3(
+        bloodflight.core.types.Vec3.new(0.0, 0.0, -bloodflight.core.types.GRAVITY_M_S2),
+    )?
+    let true_bias = bloodflight.core.types.Vec3.new(0.03, -0.02, 0.0)
+
+    let ts = t0
+    for i in 1..=3000 {
+        ts = ts.wrapping_add(bloodflight.core.types.Duration.from_us(1_000))
+        let imu = bloodflight.core.messaging.ImuSample {
+            header: bloodflight.core.messaging.MessageHeader { seq: i, timestamp: ts, validity: .Valid },
+            angular_velocity: bloodflight.core.types.AngularVelocity { rad_per_sec: true_bias },
+            acceleration: bloodflight.core.types.Acceleration { m_per_s2: accel_body },
+        }
+        let _ = ekf.update(imu, 0.001)?
+    }
+
+    let eu = bloodflight.estimation.euler_from_quaternion(ekf.orientation)?
+    assert (eu.roll_rad - roll_true).abs() < 0.03
+    assert (eu.pitch_rad + 0.15).abs() < 0.03
+
+    // High-G spike (>1.35g) is rejected from accel measurement update
+    let spike = bloodflight.core.messaging.ImuSample {
+        header: bloodflight.core.messaging.MessageHeader {
+            seq: 5000,
+            timestamp: ts.wrapping_add(bloodflight.core.types.Duration.from_us(1_000)),
+            validity: .Valid,
+        },
+        acceleration: bloodflight.core.types.Acceleration.from_g(0.0, 0.0, -4.0),
+    }
+    let est_spike = ekf.update(spike, 0.001)?
+    assert est_spike.health is .DegradedAccelRejected
+}
+
+test "closed-loop flight stack stays stable under gyro bias, sensor noise, and wind impulses" {
+    let sim = bloodflight.simulation.QuadDynamics {
+        orientation: bloodflight.estimation.quaternion_from_euler(0.18, -0.14, 0.0)?,
+        time: bloodflight.core.types.Timestamp.from_us(1_000),
+    }
+    let stack = bloodflight.examples.quadrotor.FlightStack {}
+    stack.estimator.orientation = sim.orientation
+    stack.estimator.initialized = true
+    stack.estimator.health = .Healthy
+
+    let rng = bloodflight.simulation.DetRng { state: 0xDEAD_BEEF_CAFE_BABE }
+    let gyro_bias = bloodflight.core.types.Vec3.new(0.015, -0.012, 0.008)
+    let accel_bias = bloodflight.core.types.Vec3.new(0.08, -0.06, 0.05)
+    let hover_t = sim.params.hover_throttle()
+
+    // Arm cleanly over 3 ticks
+    for i in 0..3 {
+        let imu_raw = sim.read_imu(bloodflight.core.types.Vec3.ZERO, bloodflight.core.types.Vec3.ZERO)?
+        let rc = bloodflight.drivers.RcSetpoint {
+            header: bloodflight.core.messaging.MessageHeader { seq: i, timestamp: sim.time, validity: .Valid },
+            throttle: 0.0,
+            arm_requested: true,
+            kill_switch: false,
+        }
+        let out = stack.step(imu_raw, rc, sim.time, 0.001, true)
+        sim.step(out.motors, bloodflight.core.types.Vec3.ZERO, bloodflight.core.types.Vec3.ZERO, 0.001)?
+    }
+    assert stack.supervisor.state is .Armed
+
+    // Run 5 seconds under continuous IMU noise, constant biases, wind force, and torque gusts
+    for i in 0..5000 {
+        let ideal = sim.read_imu(bloodflight.core.types.Vec3.ZERO, bloodflight.core.types.Vec3.ZERO)?
+        let noisy = bloodflight.simulation.add_imu_noise(
+            ideal,
+            mut rng,
+            0.02, // rad/s gyro noise
+            0.35, // m/s² accel vibration noise
+            gyro_bias,
+            accel_bias,
+        )
+        let rc = bloodflight.drivers.RcSetpoint {
+            header: bloodflight.core.messaging.MessageHeader { seq: i + 10, timestamp: sim.time, validity: .Valid },
+            throttle: hover_t,
+            arm_requested: true,
+            kill_switch: false,
+        }
+        let out = stack.step(noisy, rc, sim.time, 0.001, true)
+        assert !out.inhibited
+        let wind_f = bloodflight.core.types.Vec3.new(0.3, -0.2, 0.0)
+        let gust_t = if i >= 1500 && i < 1550 {
+            bloodflight.core.types.Vec3.new(0.15, -0.10, 0.04)
+        } else {
+            bloodflight.core.types.Vec3.ZERO
+        }
+        sim.step(out.motors, wind_f, gust_t, 0.001)?
+    }
+
+    let eu = bloodflight.estimation.euler_from_quaternion(sim.orientation)?
+    // Under simultaneous uncalibrated gyro/accel biases, vibration noise, constant wind force,
+    // and a 50 ms torque gust (no outer position loop), attitude remains stably bounded (~6.6 deg).
+    assert eu.roll_rad.abs() < 0.15
+    assert eu.pitch_rad.abs() < 0.15
+}

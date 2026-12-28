@@ -1,0 +1,49 @@
+/// Static topic catalog defining fixed queue capacities and freshness budgets.
+/// Dynamic topic registration and unbounded queues are disallowed on flight-critical paths.
+namespace bloodflight.core.messaging
+
+/// Closed set of flight-stack message topics.
+@derive(Copy, Eq, Hash)
+pub enum TopicId {
+    ImuRaw
+    Barometer
+    Magnetometer
+    ActuatorPlaceholder
+}
+
+/// Static capacity and staleness policy for one topic.
+@derive(Copy, Eq)
+pub struct TopicDescriptor {
+    pub id: TopicId
+    pub capacity: u64
+    pub max_age: bloodflight.core.types.Duration
+}
+
+/// Default compile-time ring-buffer capacity for BF-001.
+pub const DEFAULT_TOPIC_CAPACITY: u64 = 32
+
+/// Return the static descriptor for `id`.
+pub fn topic_descriptor(id: TopicId) -> TopicDescriptor {
+    match id {
+        .ImuRaw => TopicDescriptor {
+            id: .ImuRaw,
+            capacity: DEFAULT_TOPIC_CAPACITY,
+            max_age: bloodflight.core.types.Duration.from_us(5_000),
+        }
+        .Barometer => TopicDescriptor {
+            id: .Barometer,
+            capacity: 8,
+            max_age: bloodflight.core.types.Duration.from_us(50_000),
+        }
+        .Magnetometer => TopicDescriptor {
+            id: .Magnetometer,
+            capacity: 8,
+            max_age: bloodflight.core.types.Duration.from_us(50_000),
+        }
+        .ActuatorPlaceholder => TopicDescriptor {
+            id: .ActuatorPlaceholder,
+            capacity: 4,
+            max_age: bloodflight.core.types.Duration.from_us(5_000),
+        }
+    }
+}

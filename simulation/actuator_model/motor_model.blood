@@ -1,0 +1,29 @@
+/// First-order brushless motor and ESC lag model for closed-loop simulation (BF-006).
+namespace bloodflight.simulation
+
+/// Simulated state of all 4 normalized motor speeds/thrust fractions `[0.0, 1.0]`.
+@derive(Copy, Eq)
+pub struct MotorArray {
+    pub state: [f64; 4] = [0.0; 4]
+}
+
+/// Advance all 4 motors toward `cmd` with first-order time constant `tau_s`.
+pub fn MotorArray.step(mut m: MotorArray, cmd: [f64; 4], tau_s: f64, dt_s: f64) {
+    let alpha = if tau_s <= 0.0 || dt_s <= 0.0 {
+        1.0
+    } else {
+        dt_s / (tau_s + dt_s)
+    }
+    for i in 0..4 {
+        let target = if !std.f64.is_finite(cmd[i]) {
+            0.0
+        } else if cmd[i] < 0.0 {
+            0.0
+        } else if cmd[i] > 1.0 {
+            1.0
+        } else {
+            cmd[i]
+        }
+        m.state[i] = m.state[i] + alpha * (target - m.state[i])
+    }
+}

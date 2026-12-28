@@ -1,0 +1,10 @@
+/// Standalone host microbenchmark runner comparing Blood release (-O3, x86-64-v3)
+/// directly against identical C (clang -O3) and Rust (rustc -C opt-level=3) implementations.
+/// Uses `std.perf.now_ns()` (monotonic, no `.Clock` cap) and `.Stdio` solely to print CSV rows.
+Package {
+    name: "bloodflight_bench"
+    version: "0.1.0"
+    entry: "bloodflight_bench.main"
+    toolchain: "0.0.25"
+    caps: [.Stdio]
+}

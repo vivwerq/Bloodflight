@@ -1,0 +1,86 @@
+/// BF-001 numerical edge-case tests: NaN, +/-Inf, negative tolerance, and invalid parameters.
+namespace bloodflight.verification.numerical
+
+test "invalid and non-finite inputs fail explicitly across core math" {
+    let nan = std.f64.NAN
+    let pinf = std.f64.INFINITY
+    let ninf = std.f64.NEG_INFINITY
+
+    for bad in [nan, pinf, ninf] {
+        let v = bloodflight.core.types.Vec3.new(bad, 1.0, 0.0)
+        assert !v.is_finite()
+        assert (try v.try_normalize()) is .Err(.NonFiniteInput)
+        assert !v.approx_eq(v, 1.0)
+
+        let q = bloodflight.core.types.Quaternion.new(1.0, bad, 0.0, 0.0)
+        assert !q.is_finite()
+        assert (try q.try_normalize()) is .Err(.NonFiniteInput)
+        assert (try q.try_inverse()) is .Err(.NonFiniteInput)
+        assert (try q.try_rotate_vec3(bloodflight.core.types.Vec3.UNIT_X)) is .Err(.NonFiniteInput)
+        assert !q.approx_eq(q, 1.0)
+        assert !q.same_rotation(q, 1.0)
+
+        let m = bloodflight.core.math.Matrix3 { m00: bad }
+        assert !m.is_finite()
+        assert !m.is_orthonormal(1.0e-6)
+        assert (try m.try_inverse(1.0e-12)) is .Err(.NonFiniteInput)
+        assert (try bloodflight.core.math.compute_lpf_alpha(bad, 0.001)) is .Err(.NonFiniteInput)
+        assert (try bloodflight.core.math.lerp_f64(0.0, 1.0, bad)) is .Err(.NonFiniteInput)
+    }
+
+    // Negative tolerances and out-of-range parameters
+    assert !bloodflight.core.types.Vec3.ZERO.approx_eq(bloodflight.core.types.Vec3.ZERO, -1.0)
+    assert !bloodflight.core.types.Quaternion.IDENTITY.approx_eq(bloodflight.core.types.Quaternion.IDENTITY, -1.0)
+    assert !bloodflight.core.math.Matrix3.IDENTITY.is_orthonormal(-1.0)
+    assert (try bloodflight.core.math.clamp_f64(0.5, 2.0, 1.0)) is .Err(.InvalidParameter)
+    assert (try bloodflight.core.math.lerp_f64(0.0, 1.0, -0.1)) is .Err(.InvalidParameter)
+    assert (try bloodflight.core.math.lerp_f64(0.0, 1.0, 1.1)) is .Err(.InvalidParameter)
+    assert (try bloodflight.core.math.compute_lpf_alpha(0.0, 0.001)) is .Err(.InvalidParameter)
+    assert (try bloodflight.core.math.compute_lpf_alpha(10.0, 0.0)) is .Err(.InvalidParameter)
+}
+
+test "non-orthonormal matrix rejected by to_quaternion" {
+    let scaled = bloodflight.core.math.Matrix3.IDENTITY.scale(2.0)
+    assert !scaled.is_orthonormal(1.0e-9)
+    assert (try scaled.to_quaternion(1.0e-9)) is .Err(.InvalidParameter)
+
+    // Reflection matrix (det = -1) must be rejected as improper rotation
+    let reflection = bloodflight.core.math.Matrix3 {
+        m00: -1.0, m01: 0.0, m02: 0.0,
+        m10: 0.0, m11: 1.0, m12: 0.0,
+        m20: 0.0, m21: 0.0, m22: 1.0,
+    }
+    assert (reflection.determinant() + 1.0).abs() <= 1.0e-12
+    assert !reflection.is_orthonormal(1.0e-9)
+    assert (try reflection.to_quaternion(1.0e-9)) is .Err(.InvalidParameter)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_core_step() -> bool fails {
+    bloodflight.core.types.MathError,
+    bloodflight.core.messaging.RingError,
+} {
+    let q = bloodflight.core.types.Quaternion.from_axis_angle(
+        bloodflight.core.types.Vec3.new(1.0, -2.0, 3.0),
+        0.4,
+    )?
+    let m = bloodflight.core.math.Matrix3.from_quaternion(q)?
+    let v = bloodflight.core.types.Vec3.new(0.5, -1.5, 2.0)
+    let r1 = q.try_rotate_vec3(v)?
+    let r2 = m.mul_vec3(v)
+    let rb = bloodflight.core.messaging.ImuRingBuffer.new()
+    let sample = bloodflight.core.messaging.ImuSample {
+        header: bloodflight.core.messaging.MessageHeader {
+            seq: 1,
+            timestamp: bloodflight.core.types.Timestamp.from_us(1_000),
+            validity: .Valid,
+        },
+    }
+    let _ = rb.push(sample, .RejectWhenFull)?
+    let _ = rb.pop()?
+    r1.approx_eq(r2, 1.0e-12) && rb.is_empty()
+}
+
+test "zero heap allocation guard on core math hot paths" {
+    assert run_core_step()?
+}

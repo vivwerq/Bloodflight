@@ -1,0 +1,104 @@
+/// Deterministic interpolation primitives for scalars, vectors, and unit quaternions.
+/// Zero heap allocation and explicit rejection of non-finite or out-of-range inputs.
+namespace bloodflight.core.math
+
+/// Clamp `x` into `[lo, hi]`. Fails if any input is non-finite or `lo > hi`.
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 fails { bloodflight.core.types.MathError } {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(lo) || !std.f64.is_finite(hi) {
+        fail .NonFiniteInput
+    }
+    if lo > hi { fail .InvalidParameter }
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+/// Linear interpolation `a + (b - a) * t` with `t` validated in `[0.0, 1.0]`.
+pub fn lerp_f64(a: f64, b: f64, t: f64) -> f64 fails { bloodflight.core.types.MathError } {
+    if !std.f64.is_finite(a) || !std.f64.is_finite(b) || !std.f64.is_finite(t) {
+        fail .NonFiniteInput
+    }
+    if t < 0.0 || t > 1.0 { fail .InvalidParameter }
+    a + (b - a) * t
+}
+
+/// Linear interpolation between two `Vec3` values with `t` in `[0.0, 1.0]`.
+pub fn lerp_vec3(
+    a: bloodflight.core.types.Vec3,
+    b: bloodflight.core.types.Vec3,
+    t: f64,
+) -> bloodflight.core.types.Vec3 fails { bloodflight.core.types.MathError } {
+    if !a.is_finite() || !b.is_finite() || !std.f64.is_finite(t) {
+        fail .NonFiniteInput
+    }
+    if t < 0.0 || t > 1.0 { fail .InvalidParameter }
+    bloodflight.core.types.Vec3 {
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+        z: a.z + (b.z - a.z) * t,
+    }
+}
+
+/// Shortest-path normalized linear interpolation (NLERP) between two orientations.
+pub fn nlerp(
+    a: bloodflight.core.types.Quaternion,
+    b: bloodflight.core.types.Quaternion,
+    t: f64,
+) -> bloodflight.core.types.Quaternion fails { bloodflight.core.types.MathError } {
+    if !std.f64.is_finite(t) { fail .NonFiniteInput }
+    if t < 0.0 || t > 1.0 { fail .InvalidParameter }
+    let ua = a.try_normalize()?
+    let ub0 = b.try_normalize()?
+    let dot0 = ua.dot(ub0)
+    let ub = if dot0 < 0.0 {
+        bloodflight.core.types.Quaternion { w: -ub0.w, x: -ub0.x, y: -ub0.y, z: -ub0.z }
+    } else {
+        ub0
+    }
+    let blended = bloodflight.core.types.Quaternion {
+        w: ua.w + (ub.w - ua.w) * t,
+        x: ua.x + (ub.x - ua.x) * t,
+        y: ua.y + (ub.y - ua.y) * t,
+        z: ua.z + (ub.z - ua.z) * t,
+    }
+    blended.try_normalize()?
+}
+
+/// Shortest-path spherical linear interpolation (SLERP) between two orientations.
+/// Falls back smoothly to normalized linear blending when angles are very small.
+pub fn slerp(
+    a: bloodflight.core.types.Quaternion,
+    b: bloodflight.core.types.Quaternion,
+    t: f64,
+) -> bloodflight.core.types.Quaternion fails { bloodflight.core.types.MathError } {
+    if !std.f64.is_finite(t) { fail .NonFiniteInput }
+    if t < 0.0 || t > 1.0 { fail .InvalidParameter }
+    let ua = a.try_normalize()?
+    let ub0 = b.try_normalize()?
+    let dot_raw = ua.dot(ub0)
+    let (ub, dot) = if dot_raw < 0.0 {
+        (
+            bloodflight.core.types.Quaternion { w: -ub0.w, x: -ub0.x, y: -ub0.y, z: -ub0.z },
+            -dot_raw,
+        )
+    } else {
+        (ub0, dot_raw)
+    }
+    if dot > 0.999_5 {
+        return nlerp(ua, ub, t)?
+    }
+    let clamped = clamp_f64(dot, -1.0, 1.0)?
+    let theta_0 = std.f64.acos(clamped)
+    let theta = theta_0 * t
+    let sin_theta_0 = std.f64.sin(theta_0)
+    if sin_theta_0.abs() < 1.0e-12 {
+        return nlerp(ua, ub, t)?
+    }
+    let w0 = std.f64.sin(theta_0 - theta) / sin_theta_0
+    let w1 = std.f64.sin(theta) / sin_theta_0
+    let out = bloodflight.core.types.Quaternion {
+        w: ua.w * w0 + ub.w * w1,
+        x: ua.x * w0 + ub.x * w1,
+        y: ua.y * w0 + ub.y * w1,
+        z: ua.z * w0 + ub.z * w1,
+    }
+    out.try_normalize()?
+}

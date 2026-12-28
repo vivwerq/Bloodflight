@@ -1,0 +1,335 @@
+/// Apples-to-apples host microbenchmark (Blood release -O3, x86-64-v3, IEEE-754 f64).
+/// Mirrors the exact algorithms and checksums in `../c_bench.c` and `../rust_bench.rs`.
+/// Host x86_64 numbers only — NOT STM32H743/Cortex-M7 WCET or PX4/ArduPilot/Betaflight numbers.
+namespace bloodflight_bench
+
+const GRAVITY: f64 = 9.806_65
+
+@derive(Copy)
+priv struct Vec3 { x: f64, y: f64, z: f64 }
+
+@derive(Copy)
+priv struct Quat { w: f64, x: f64, y: f64, z: f64 }
+
+@derive(Copy)
+priv struct Mat3 { m: [f64; 9] }
+
+@derive(Copy)
+priv struct ImuSample {
+    seq: u64 = 0
+    ts: u64 = 0
+    validity: i32 = 0
+    gyro: [f64; 3] = [0.0; 3]
+    accel: [f64; 3] = [0.0; 3]
+    temp_c: f64 = 0.0
+}
+
+priv struct Ring32 {
+    slots: [ImuSample; 32] = [ImuSample {}; 32]
+    head: u64 = 0
+    tail: u64 = 0
+    count: u64 = 0
+}
+
+@inline
+priv fn v_add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+
+@inline
+priv fn v_scale(a: Vec3, s: f64) -> Vec3 { Vec3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+
+@inline
+priv fn v_cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+@inline
+priv fn v_norm(v: Vec3) -> f64 {
+    let m = std.f64.max(v.x.abs(), std.f64.max(v.y.abs(), v.z.abs()))
+    if m == 0.0 { return 0.0 }
+    let x = v.x / m
+    let y = v.y / m
+    let z = v.z / m
+    m * std.f64.sqrt(x * x + y * y + z * z)
+}
+
+@inline
+priv fn v_try_norm(v: Vec3) -> Option<Vec3> {
+    if !std.f64.is_finite(v.x) || !std.f64.is_finite(v.y) || !std.f64.is_finite(v.z) { return .None }
+    let m = std.f64.max(v.x.abs(), std.f64.max(v.y.abs(), v.z.abs()))
+    if m == 0.0 { return .None }
+    let x = v.x / m
+    let y = v.y / m
+    let z = v.z / m
+    let d = std.f64.sqrt(x * x + y * y + z * z)
+    if !std.f64.is_finite(d) || d == 0.0 { return .None }
+    .Some(Vec3 { x: x / d, y: y / d, z: z / d })
+}
+
+@inline
+priv fn q_try_norm(q: Quat) -> Option<Quat> {
+    if !std.f64.is_finite(q.w) || !std.f64.is_finite(q.x) || !std.f64.is_finite(q.y) || !std.f64.is_finite(q.z) {
+        return .None
+    }
+    let m0 = std.f64.max(q.w.abs(), q.x.abs())
+    let m1 = std.f64.max(q.y.abs(), q.z.abs())
+    let m = std.f64.max(m0, m1)
+    if m == 0.0 { return .None }
+    let sw = q.w / m
+    let sx = q.x / m
+    let sy = q.y / m
+    let sz = q.z / m
+    let d = std.f64.sqrt(sw * sw + sx * sx + sy * sy + sz * sz)
+    if !std.f64.is_finite(d) || d == 0.0 { return .None }
+    .Some(Quat { w: sw / d, x: sx / d, y: sy / d, z: sz / d })
+}
+
+@inline
+priv fn q_mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    }
+}
+
+@inline
+priv fn q_conj(q: Quat) -> Quat { Quat { w: q.w, x: -q.x, y: -q.y, z: -q.z } }
+
+@inline
+priv fn q_canon(q: Quat) -> Quat {
+    let flip = q.w < 0.0
+        || (q.w == 0.0 && q.x < 0.0)
+        || (q.w == 0.0 && q.x == 0.0 && q.y < 0.0)
+        || (q.w == 0.0 && q.x == 0.0 && q.y == 0.0 && q.z < 0.0)
+    if flip { Quat { w: -q.w, x: -q.x, y: -q.y, z: -q.z } } else { q }
+}
+
+@inline
+priv fn q_rot(q: Quat, v: Vec3) -> Option<Vec3> {
+    let .Some(u) = q_try_norm(q) else { return .None }
+    let qv = Vec3 { x: u.x, y: u.y, z: u.z }
+    let t = v_scale(v_cross(qv, v), 2.0)
+    .Some(v_add(v_add(v, v_scale(t, u.w)), v_cross(qv, t)))
+}
+
+@inline
+priv fn q_from_axis_angle(axis: Vec3, angle: f64) -> Option<Quat> {
+    if !std.f64.is_finite(angle) { return .None }
+    let .Some(ua) = v_try_norm(axis) else { return .None }
+    let half = angle * 0.5
+    let s = std.f64.sin(half)
+    let c = std.f64.cos(half)
+    q_try_norm(Quat { w: c, x: ua.x * s, y: ua.y * s, z: ua.z * s })
+}
+
+@inline
+priv fn m_from_q(u: Quat) -> Mat3 {
+    let xx = u.x * u.x
+    let yy = u.y * u.y
+    let zz = u.z * u.z
+    let xy = u.x * u.y
+    let xz = u.x * u.z
+    let yz = u.y * u.z
+    let wx = u.w * u.x
+    let wy = u.w * u.y
+    let wz = u.w * u.z
+    Mat3 {
+        m: [
+            1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy),
+            2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx),
+            2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy),
+        ],
+    }
+}
+
+@inline
+priv fn m_mul(a: Mat3, b: Mat3) -> Mat3 {
+    Mat3 {
+        m: [
+            a.m[0] * b.m[0] + a.m[1] * b.m[3] + a.m[2] * b.m[6],
+            a.m[0] * b.m[1] + a.m[1] * b.m[4] + a.m[2] * b.m[7],
+            a.m[0] * b.m[2] + a.m[1] * b.m[5] + a.m[2] * b.m[8],
+            a.m[3] * b.m[0] + a.m[4] * b.m[3] + a.m[5] * b.m[6],
+            a.m[3] * b.m[1] + a.m[4] * b.m[4] + a.m[5] * b.m[7],
+            a.m[3] * b.m[2] + a.m[4] * b.m[5] + a.m[5] * b.m[8],
+            a.m[6] * b.m[0] + a.m[7] * b.m[3] + a.m[8] * b.m[6],
+            a.m[6] * b.m[1] + a.m[7] * b.m[4] + a.m[8] * b.m[7],
+            a.m[6] * b.m[2] + a.m[7] * b.m[5] + a.m[8] * b.m[8],
+        ],
+    }
+}
+
+@inline
+priv fn clamp_sym(x: f64, lim: f64) -> f64 {
+    if x < -lim { -lim } else if x > lim { lim } else { x }
+}
+
+@inline
+priv fn clamp_unit(x: f64) -> f64 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn report(name: str, iters: u64, dt_ns: u64, chk: f64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ns_op = dt_ns.to_f64() / iters.to_f64()
+    let mops = iters.to_f64() / (dt_ns.to_f64() * 1.0e-3)
+    let line = "Blood,$name,$iters,$ns_op,$mops,$chk\n"
+    std.sys.Stdio.write_out(line)?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let iters_math: u64 = 5_000_000
+    let iters_ring: u64 = 5_000_000
+    let iters_tick: u64 = 2_000_000
+
+    // 1. Vec3 cross + normalize
+    let a = Vec3 { x: 1.2, y: -3.4, z: 5.6 }
+    let b = Vec3 { x: -0.7, y: 2.1, z: 4.3 }
+    let acc1 = 0.0
+    let t0 = std.perf.now_ns()
+    for _ in 0..iters_math {
+        if v_try_norm(v_cross(a, b)) is .Some(u) {
+            acc1 += u.x
+        }
+        a.x += 1.0e-9
+    }
+    report("vec3_cross_norm", iters_math, std.perf.now_ns() - t0, std.f64.black_box(acc1))?
+
+    // 2. Quaternion mul + rotate Vec3
+    let q = Quat { w: 0.923_879_532_5, x: 0.2, y: -0.15, z: 0.289_9 }
+    let dq = Quat { w: 0.999_998, x: 0.001, y: -0.001, z: 0.001 }
+    let v = Vec3 { x: 1.0, y: -2.0, z: 3.0 }
+    let acc2 = 0.0
+    let t1 = std.perf.now_ns()
+    for _ in 0..iters_math {
+        if q_try_norm(q_mul(q, dq)) is .Some(qn) {
+            q = qn
+            if q_rot(q, v) is .Some(r) {
+                acc2 += r.z
+            }
+        }
+    }
+    report("quat_mul_rotate", iters_math, std.perf.now_ns() - t1, std.f64.black_box(acc2))?
+
+    // 3. Matrix3 multiply
+    let qm = q_try_norm(Quat { w: 0.923_879_532_5, x: 0.2, y: -0.15, z: 0.289_9 }) ?? Quat { w: 1.0, x: 0.0, y: 0.0, z: 0.0 }
+    let acc_m = m_from_q(qm)
+    let bm = m_from_q(Quat { w: 0.999_998, x: 0.001, y: -0.001, z: 0.001 })
+    let t2 = std.perf.now_ns()
+    for _ in 0..iters_math {
+        acc_m = m_mul(acc_m, bm)
+    }
+    let mchk = acc_m.m[0] + acc_m.m[4] + acc_m.m[8]
+    report("mat3_mul", iters_math, std.perf.now_ns() - t2, std.f64.black_box(mchk))?
+
+    // 4. ImuRingBuffer push/pop (32 slots)
+    let rb = Ring32 {}
+    let s = ImuSample {
+        seq: 1,
+        ts: 1000,
+        validity: 1,
+        gyro: [0.1, 0.2, 0.3],
+        accel: [0.0, 0.0, -GRAVITY],
+        temp_c: 25.0,
+    }
+    let sum: u64 = 0
+    let t3 = std.perf.now_ns()
+    for i in 0..iters_ring {
+        s.seq = i
+        rb.slots[rb.tail] = s
+        rb.tail = (rb.tail + 1) & 31
+        rb.count += 1
+        let out = rb.slots[rb.head]
+        rb.head = (rb.head + 1) & 31
+        rb.count -= 1
+        sum = sum.wrapping_add(out.seq)
+    }
+    report("ring32_push_pop", iters_ring, std.perf.now_ns() - t3, (sum & 0xffff).to_f64())?
+
+    // 5. Full 1 kHz flight-control tick (comp filter + attitude + PID + Quad-X mix + gate)
+    let fq = Quat { w: 1.0, x: 0.0, y: 0.0, z: 0.0 }
+    let i_bias = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let i_r = 0.0
+    let i_p = 0.0
+    let i_y = 0.0
+    let prev_r = 0.0
+    let prev_p = 0.0
+    let prev_y = 0.0
+    let d_r = 0.0
+    let d_p = 0.0
+    let d_y = 0.0
+    let init = false
+    let dt = 0.001
+    let d_alpha = (2.0 * std.f64.PI * 40.0 * dt) / (1.0 + 2.0 * std.f64.PI * 40.0 * dt)
+    let acc5 = 0.0
+    let t4 = std.perf.now_ns()
+    for i in 0..iters_tick {
+        let gyro = Vec3 { x: 0.02 * std.f64.sin(i.to_f64() * 0.001), y: -0.01, z: 0.005 }
+        let accel = Vec3 { x: 0.15, y: -0.1, z: -GRAVITY }
+        let gmag = v_norm(accel) / GRAVITY
+        let corr = i_bias
+        if gmag >= 0.65 && gmag <= 1.35 {
+            if v_try_norm(v_scale(accel, -1.0)) is .Some(md) {
+                if q_rot(q_conj(fq), Vec3 { x: 0.0, y: 0.0, z: 1.0 }) is .Some(ed) {
+                    let e = v_cross(md, ed)
+                    i_bias.x = clamp_sym(i_bias.x + e.x * 0.05 * dt, 0.25)
+                    i_bias.y = clamp_sym(i_bias.y + e.y * 0.05 * dt, 0.25)
+                    i_bias.z = clamp_sym(i_bias.z + e.z * 0.05 * dt, 0.25)
+                    corr = v_add(v_scale(e, 1.5), i_bias)
+                }
+            }
+        }
+        let omega = v_add(gyro, corr)
+        let wn = v_norm(omega)
+        let dq = Quat { w: 1.0, x: 0.0, y: 0.0, z: 0.0 }
+        if wn > 1.0e-12 {
+            if q_from_axis_angle(omega, wn * dt) is .Some(dqq) {
+                dq = dqq
+            }
+        }
+        if q_try_norm(q_mul(fq, dq)) is .Some(nq) {
+            fq = q_canon(nq)
+        }
+
+        let qe = q_canon(q_conj(fq))
+        let sp_r = clamp_sym(2.0 * qe.x * 5.5, 5.0)
+        let sp_p = clamp_sym(2.0 * qe.y * 5.5, 5.0)
+        let sp_y = clamp_sym(2.0 * qe.z * 3.0, 3.5)
+
+        let er = sp_r - gyro.x
+        let ep = sp_p - gyro.y
+        let ey = sp_y - gyro.z
+        let dr = if init { -(gyro.x - prev_r) / dt } else { 0.0 }
+        let dp = if init { -(gyro.y - prev_p) / dt } else { 0.0 }
+        let dy = if init { -(gyro.z - prev_y) / dt } else { 0.0 }
+        d_r = if init { d_r + d_alpha * (dr - d_r) } else { dr }
+        d_p = if init { d_p + d_alpha * (dp - d_p) } else { dp }
+        d_y = if init { d_y + d_alpha * (dy - d_y) } else { dy }
+        prev_r = gyro.x
+        prev_p = gyro.y
+        prev_y = gyro.z
+        init = true
+        i_r = clamp_sym(i_r + er * dt, 0.25 / 0.08)
+        i_p = clamp_sym(i_p + ep * dt, 0.25 / 0.08)
+        i_y = clamp_sym(i_y + ey * dt, 0.25 / 0.10)
+        let wr = clamp_sym(0.22 * er + 0.08 * i_r + 0.006 * d_r, 0.70)
+        let wp = clamp_sym(0.22 * ep + 0.08 * i_p + 0.006 * d_p, 0.70)
+        let wy = clamp_sym(0.35 * ey + 0.10 * i_y, 0.50)
+
+        let t = 0.4
+        let m0 = t - wr + wp + wy
+        let m1 = t + wr - wp + wy
+        let m2 = t + wr + wp - wy
+        let m3 = t - wr - wp - wy
+        let mn = std.f64.min(std.f64.min(m0, m1), std.f64.min(m2, m3))
+        let mx = std.f64.max(std.f64.max(m0, m1), std.f64.max(m2, m3))
+        let span = mx - mn
+        let sc = if span > 1.0 { 1.0 / span } else { 1.0 }
+        acc5 += clamp_unit(t + (-wr + wp + wy) * sc)
+            + clamp_unit(t + (wr - wp + wy) * sc)
+            + clamp_unit(t + (wr + wp - wy) * sc)
+            + clamp_unit(t + (-wr - wp - wy) * sc)
+    }
+    report("full_1khz_tick", iters_tick, std.perf.now_ns() - t4, std.f64.black_box(acc5))?
+    0
+}

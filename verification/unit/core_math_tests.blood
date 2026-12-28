@@ -1,0 +1,199 @@
+/// BF-001 unit verification tests for `Vec3`, `Quaternion`, `Matrix3`, units, interpolation, and LPF.
+namespace bloodflight.verification.unit
+
+test "vec3 addition, subtraction, scaling, and multiplication" {
+    let a = bloodflight.core.types.Vec3.new(1.0, -2.0, 3.5)
+    let b = bloodflight.core.types.Vec3.new(-4.0, 5.0, 0.5)
+
+    let sum = a.add(b)
+    assert sum.approx_eq(bloodflight.core.types.Vec3.new(-3.0, 3.0, 4.0), 1.0e-12)
+
+    let diff = a.sub(b)
+    assert diff.approx_eq(bloodflight.core.types.Vec3.new(5.0, -7.0, 3.0), 1.0e-12)
+
+    let scaled = a.scale(2.0)
+    assert scaled.approx_eq(bloodflight.core.types.Vec3.new(2.0, -4.0, 7.0), 1.0e-12)
+
+    let had = a.mul_elem(b)
+    assert had.approx_eq(bloodflight.core.types.Vec3.new(-4.0, -10.0, 1.75), 1.0e-12)
+
+    let d = a.dot(b)
+    assert (d - (-12.25)).abs() <= 1.0e-12
+
+    // Right-handed basis cross products: X × Y = Z, Y × Z = X, Z × X = Y
+    let xy = bloodflight.core.types.Vec3.UNIT_X.cross(bloodflight.core.types.Vec3.UNIT_Y)
+    let yz = bloodflight.core.types.Vec3.UNIT_Y.cross(bloodflight.core.types.Vec3.UNIT_Z)
+    let zx = bloodflight.core.types.Vec3.UNIT_Z.cross(bloodflight.core.types.Vec3.UNIT_X)
+    assert xy.approx_eq(bloodflight.core.types.Vec3.UNIT_Z, 1.0e-12)
+    assert yz.approx_eq(bloodflight.core.types.Vec3.UNIT_X, 1.0e-12)
+    assert zx.approx_eq(bloodflight.core.types.Vec3.UNIT_Y, 1.0e-12)
+}
+
+test "vec3 normalization handles normal, zero, and extreme vectors" {
+    let u = bloodflight.core.types.Vec3.new(3.0, 4.0, 0.0).try_normalize()?
+    assert u.approx_eq(bloodflight.core.types.Vec3.new(0.6, 0.8, 0.0), 1.0e-12)
+    assert (u.norm() - 1.0).abs() <= 1.0e-12
+
+    let zero_res = try bloodflight.core.types.Vec3.ZERO.try_normalize()
+    assert zero_res is .Err(.ZeroNorm)
+
+    let tiny = bloodflight.core.types.Vec3.new(1.0e-15, 0.0, 0.0)
+    let min_res = try tiny.try_normalize_min(bloodflight.core.types.NORM_EPSILON)
+    assert min_res is .Err(.ZeroNorm)
+
+    // Overflow/underflow resistance via max-component scaling
+    let huge = bloodflight.core.types.Vec3.new(3.0e200, 4.0e200, 0.0).try_normalize()?
+    assert huge.approx_eq(bloodflight.core.types.Vec3.new(0.6, 0.8, 0.0), 1.0e-12)
+
+    let sub = bloodflight.core.types.Vec3.new(3.0e-200, 4.0e-200, 0.0).try_normalize()?
+    assert sub.approx_eq(bloodflight.core.types.Vec3.new(0.6, 0.8, 0.0), 1.0e-12)
+}
+
+test "quaternion identity and normalization behavior" {
+    let id = bloodflight.core.types.Quaternion.IDENTITY
+    assert (id.norm() - 1.0).abs() <= 1.0e-12
+
+    let q = bloodflight.core.types.Quaternion.new(2.0, 0.0, 0.0, 0.0).try_normalize()?
+    assert q.approx_eq(id, 1.0e-12)
+
+    let r = bloodflight.core.types.Quaternion.from_axis_angle(
+        bloodflight.core.types.Vec3.new(1.0, 2.0, 3.0),
+        0.75,
+    )?
+    assert id.mul(r).approx_eq(r, 1.0e-12)
+    assert r.mul(id).approx_eq(r, 1.0e-12)
+
+    let v = bloodflight.core.types.Vec3.new(1.5, -2.25, 4.0)
+    let rotated_id = id.try_rotate_vec3(v)?
+    assert rotated_id.approx_eq(v, 1.0e-12)
+
+    let inv = r.try_inverse()?
+    assert r.mul(inv).same_rotation(id, 1.0e-12)
+    assert inv.mul(r).same_rotation(id, 1.0e-12)
+
+    let zero_q = try bloodflight.core.types.Quaternion.new(0.0, 0.0, 0.0, 0.0).try_normalize()
+    assert zero_q is .Err(.ZeroNorm)
+
+    let huge_q = bloodflight.core.types.Quaternion.new(1.0e200, 1.0e200, 1.0e200, 1.0e200).try_normalize()?
+    assert (huge_q.norm() - 1.0).abs() <= 1.0e-12
+    assert huge_q.approx_eq(bloodflight.core.types.Quaternion.new(0.5, 0.5, 0.5, 0.5), 1.0e-12)
+}
+
+test "rotation round trips across quaternion and matrix3 including pi branches" {
+    let v = bloodflight.core.types.Vec3.new(1.2, -0.7, 2.3)
+
+    // 90° yaw about +Z (body FRD -> world NED): Forward (+X) rotates to East (+Y)
+    let q_yaw = bloodflight.core.types.Quaternion.from_axis_angle(
+        bloodflight.core.types.Vec3.UNIT_Z,
+        std.f64.HALF_PI,
+    )?
+    let fwd_rot = q_yaw.try_rotate_vec3(bloodflight.core.types.Vec3.UNIT_X)?
+    assert fwd_rot.approx_eq(bloodflight.core.types.Vec3.UNIT_Y, 1.0e-12)
+
+    let m_yaw = bloodflight.core.math.Matrix3.from_quaternion(q_yaw)?
+    assert m_yaw.is_orthonormal(1.0e-12)
+    assert m_yaw.mul_vec3(v).approx_eq(q_yaw.try_rotate_vec3(v)?, 1.0e-12)
+    assert q_yaw.try_inverse_rotate_vec3(q_yaw.try_rotate_vec3(v)?)?.approx_eq(v, 1.0e-12)
+
+    // Exercise all 4 Shepperd branches in Matrix3.to_quaternion:
+    // tr > 0 (0.6 rad), pi around X, pi around Y, pi around Z
+    let q0 = bloodflight.core.types.Quaternion.from_axis_angle(
+        bloodflight.core.types.Vec3.new(0.3, -0.5, 0.8),
+        0.6,
+    )?
+    let q1 = bloodflight.core.types.Quaternion.from_axis_angle(bloodflight.core.types.Vec3.UNIT_X, std.f64.PI)?
+    let q2 = bloodflight.core.types.Quaternion.from_axis_angle(bloodflight.core.types.Vec3.UNIT_Y, std.f64.PI)?
+    let q3 = bloodflight.core.types.Quaternion.from_axis_angle(bloodflight.core.types.Vec3.UNIT_Z, std.f64.PI)?
+
+    for q in [q0, q1, q2, q3] {
+        let m = bloodflight.core.math.Matrix3.from_quaternion(q)?
+        assert m.is_orthonormal(1.0e-12)
+        let q_back = m.to_quaternion(1.0e-12)?
+        assert q_back.same_rotation(q, 1.0e-12)
+        assert q_back.try_rotate_vec3(v)?.approx_eq(m.mul_vec3(v), 1.0e-12)
+    }
+}
+
+test "matrix3 algebraic properties and checked inverse" {
+    let id = bloodflight.core.math.Matrix3.IDENTITY
+    let a = bloodflight.core.math.Matrix3 {
+        m00: 1.0, m01: 2.0, m02: 3.0,
+        m10: 0.0, m11: 1.0, m12: 4.0,
+        m20: 5.0, m21: 6.0, m22: 0.0,
+    }
+    let b = bloodflight.core.math.Matrix3 {
+        m00: -2.0, m01: 1.0, m02: 0.0,
+        m10: 3.0, m11: 0.0, m12: 2.0,
+        m20: 1.0, m21: -1.0, m22: 4.0,
+    }
+    let c = bloodflight.core.math.Matrix3 {
+        m00: 2.0, m01: 0.0, m02: 1.0,
+        m10: -1.0, m11: 3.0, m12: 0.0,
+        m20: 0.0, m21: 2.0, m22: -1.0,
+    }
+
+    assert a.mul(id).approx_eq(a, 1.0e-12)
+    assert id.mul(a).approx_eq(a, 1.0e-12)
+
+    // Associativity: (A*B)*C == A*(B*C)
+    assert a.mul(b).mul(c).approx_eq(a.mul(b.mul(c)), 1.0e-11)
+
+    // Left distributivity: A*(B+C) == A*B + A*C
+    assert a.mul(b.add(c)).approx_eq(a.mul(b).add(a.mul(c)), 1.0e-11)
+
+    // Transpose of product: (A*B)ᵀ == Bᵀ * Aᵀ
+    assert a.mul(b).transpose().approx_eq(b.transpose().mul(a.transpose()), 1.0e-12)
+
+    // Determinant and inverse round trip (det(a) == 1.0)
+    assert (a.determinant() - 1.0).abs() <= 1.0e-12
+    let a_inv = a.try_inverse(1.0e-12)?
+    assert a.mul(a_inv).approx_eq(id, 1.0e-12)
+    assert a_inv.mul(a).approx_eq(id, 1.0e-12)
+
+    // Singular matrix rejected explicitly
+    let singular = bloodflight.core.math.Matrix3 {
+        m00: 1.0, m01: 2.0, m02: 3.0,
+        m10: 2.0, m11: 4.0, m12: 6.0,
+        m20: 3.0, m21: 6.0, m22: 9.0,
+    }
+    let inv_res = try singular.try_inverse(1.0e-12)
+    assert inv_res is .Err(.SingularMatrix)
+}
+
+test "units, slerp, nlerp, and first-order low-pass filter" {
+    let w = bloodflight.core.types.AngularVelocity.from_deg_per_sec(180.0, 0.0, -90.0)
+    assert (w.rad_per_sec.x - std.f64.PI).abs() <= 1.0e-12
+    assert (w.rad_per_sec.z + std.f64.HALF_PI).abs() <= 1.0e-12
+
+    let g = bloodflight.core.types.Acceleration.from_g(0.0, 0.0, -1.0)
+    assert (g.m_per_s2.z + bloodflight.core.types.GRAVITY_M_S2).abs() <= 1.0e-12
+
+    let ang = bloodflight.core.types.Radians.from_deg(90.0)
+    assert (ang.value - std.f64.HALF_PI).abs() <= 1.0e-12
+    assert (ang.to_deg() - 90.0).abs() <= 1.0e-12
+
+    let qa = bloodflight.core.types.Quaternion.IDENTITY
+    let qb = bloodflight.core.types.Quaternion.from_axis_angle(
+        bloodflight.core.types.Vec3.UNIT_Z,
+        std.f64.HALF_PI,
+    )?
+    let mid_expected = bloodflight.core.types.Quaternion.from_axis_angle(
+        bloodflight.core.types.Vec3.UNIT_Z,
+        std.f64.HALF_PI * 0.5,
+    )?
+    let mid_s = bloodflight.core.math.slerp(qa, qb, 0.5)?
+    let mid_n = bloodflight.core.math.nlerp(qa, qb, 0.5)?
+    assert mid_s.same_rotation(mid_expected, 1.0e-12)
+    assert mid_n.same_rotation(mid_expected, 1.0e-12)
+
+    // First-order LPF
+    let alpha = bloodflight.core.math.compute_lpf_alpha(20.0, 0.001)?
+    let lpf = bloodflight.core.math.FirstOrderLpf {}
+    let y0 = lpf.update(10.0, alpha)?
+    assert (y0 - 10.0).abs() <= 1.0e-12
+    let y1 = lpf.update(20.0, alpha)?
+    assert y1 > 10.0 && y1 < 20.0
+    let bad = try lpf.update(std.f64.NAN, alpha)
+    assert bad is .Err(.NonFiniteInput)
+    assert (lpf.value - y1).abs() <= 1.0e-12
+}

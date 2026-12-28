@@ -1,0 +1,88 @@
+/// Independent flight safety supervisor owning arming transitions, failsafe latching,
+/// and the sole `output_inhibit` decision (BF-005).
+///
+/// Key invariants:
+/// - Default state at boot is `ArmingState.Disarmed` with `latched_reason = .NotArmed`.
+/// - Any fault while `Armed` immediately transitions to `FaultLocked` and inhibits all motors.
+/// - Leaving `FaultLocked` requires kill switch released, arm switch lowered (`!arm_requested`),
+///   and all health checks passing — preventing unintended auto-rearm after a transient glitch.
+namespace bloodflight.safety
+
+/// Configuration limits for the safety supervisor.
+@derive(Copy, Eq)
+pub struct SupervisorConfig {
+    pub arm_max_throttle: f64 = 0.05
+    pub imu_max_age: bloodflight.core.types.Duration = bloodflight.core.types.Duration.from_us(5_000)
+    pub rc_max_age: bloodflight.core.types.Duration = bloodflight.core.types.Duration.from_us(100_000)
+}
+
+/// Stateful safety supervisor (zero heap allocation).
+@derive(Copy, Eq)
+pub struct SafetySupervisor {
+    pub config: SupervisorConfig = SupervisorConfig {}
+    pub state: ArmingState = .Disarmed
+    pub latched_reason: FailsafeReason = .NotArmed
+}
+
+/// Advance the supervisor state machine for one cycle from `h`.
+pub fn SafetySupervisor.step(mut sup: SafetySupervisor, h: HealthSnapshot) {
+    let fault = detect_failsafe(h)
+
+    match sup.state {
+        .Disarmed => {
+            if !(fault is .None) {
+                sup.state = .FaultLocked
+                sup.latched_reason = fault
+            } else if h.arm_requested {
+                sup.state = .PreArmCheck
+                sup.latched_reason = .NotArmed
+            } else {
+                sup.latched_reason = .NotArmed
+            }
+        }
+        .PreArmCheck => {
+            if !(fault is .None) {
+                sup.state = .FaultLocked
+                sup.latched_reason = fault
+            } else if !h.arm_requested {
+                sup.state = .Disarmed
+                sup.latched_reason = .ManualDisarm
+            } else if pre_arm_ready(h) {
+                sup.state = .Armed
+                sup.latched_reason = .None
+            }
+        }
+        .Armed => {
+            if !(fault is .None) {
+                sup.state = .FaultLocked
+                sup.latched_reason = fault
+            } else if !h.arm_requested {
+                sup.state = .Disarmed
+                sup.latched_reason = .ManualDisarm
+            }
+        }
+        .FaultLocked => {
+            // Stay locked until switch is explicitly disarmed AND all faults clear.
+            if !(fault is .None) {
+                sup.latched_reason = fault
+            } else if !h.arm_requested {
+                sup.state = .Disarmed
+                sup.latched_reason = .NotArmed
+            }
+        }
+    }
+}
+
+/// Gate desired motor commands using the supervisor's current state and failsafe latch.
+/// If a desired motor value is invalid (`NaN`/out-of-range) while `Armed`, latches `FaultLocked`.
+pub fn SafetySupervisor.gate_outputs(
+    mut sup: SafetySupervisor,
+    desired: bloodflight.control.DesiredMotorCommands,
+) -> AuthorizedActuatorOutput {
+    let gated = apply_output_inhibit(sup.state, sup.latched_reason, desired)
+    if gated.reason is .InvalidMotorOutput && sup.state is .Armed {
+        sup.state = .FaultLocked
+        sup.latched_reason = .InvalidMotorOutput
+    }
+    gated
+}

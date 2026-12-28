@@ -1,0 +1,58 @@
+/// Minimal deterministic first-order low-pass filter primitives for BF-001.
+/// Zero heap allocation; rejects non-finite inputs and invalid sample rates or cutoffs.
+namespace bloodflight.core.math
+
+/// Single-channel first-order exponential low-pass filter.
+@derive(Copy, Eq)
+pub struct FirstOrderLpf {
+    pub value: f64 = 0.0
+    pub initialized: bool = false
+}
+
+/// Reset filter state to uninitialized.
+@inline
+pub fn FirstOrderLpf.reset(mut f: FirstOrderLpf) {
+    f.value = 0.0
+    f.initialized = false
+}
+
+/// Compute smoothing factor `alpha = (2π fc dt) / (1 + 2π fc dt)` in `(0, 1)`.
+/// Fails if `cutoff_hz <= 0`, `dt_s <= 0`, or any parameter is non-finite.
+pub fn compute_lpf_alpha(cutoff_hz: f64, dt_s: f64) -> f64 fails { bloodflight.core.types.MathError } {
+    if !std.f64.is_finite(cutoff_hz) || !std.f64.is_finite(dt_s) {
+        fail .NonFiniteInput
+    }
+    if cutoff_hz <= 0.0 || dt_s <= 0.0 {
+        fail .InvalidParameter
+    }
+    let rc_inv_dt = 2.0 * std.f64.PI * cutoff_hz * dt_s
+    let alpha = rc_inv_dt / (1.0 + rc_inv_dt)
+    if !std.f64.is_finite(alpha) || alpha <= 0.0 || alpha >= 1.0 {
+        fail .InvalidParameter
+    }
+    alpha
+}
+
+/// Update the filter with a new finite sample using smoothing factor `alpha` in `[0, 1]`.
+/// Rejects non-finite samples without corrupting the stored filter state.
+pub fn FirstOrderLpf.update(
+    mut f: FirstOrderLpf,
+    sample: f64,
+    alpha: f64,
+) -> f64 fails { bloodflight.core.types.MathError } {
+    if !std.f64.is_finite(sample) || !std.f64.is_finite(alpha) {
+        fail .NonFiniteInput
+    }
+    if alpha < 0.0 || alpha > 1.0 {
+        fail .InvalidParameter
+    }
+    if !f.initialized {
+        f.value = sample
+        f.initialized = true
+        return sample
+    }
+    let next = f.value + alpha * (sample - f.value)
+    if !std.f64.is_finite(next) { fail .NonFiniteInput }
+    f.value = next
+    next
+}

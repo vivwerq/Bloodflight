@@ -1,0 +1,30 @@
+/// Deterministic monotonic watchdog tracker (BF-005).
+/// Zero OS clock access; callers supply monotonic `Timestamp` inputs.
+namespace bloodflight.middleware
+
+/// Tracks control-loop liveness against a fixed timeout duration.
+@derive(Copy, Eq)
+pub struct Watchdog {
+    pub last_feed: bloodflight.core.types.Timestamp = bloodflight.core.types.Timestamp.ZERO
+    pub timeout: bloodflight.core.types.Duration = bloodflight.core.types.Duration.from_us(20_000)
+    pub ever_fed: bool = false
+}
+
+/// Record a watchdog heartbeat at monotonic time `now`.
+pub fn Watchdog.feed(mut wd: Watchdog, now: bloodflight.core.types.Timestamp) {
+    wd.last_feed = now
+    wd.ever_fed = true
+}
+
+/// True if the watchdog was never fed or if `now - last_feed > timeout` (or clock went backward).
+/// Fail-closed: any timestamp anomaly reports expired.
+pub fn Watchdog.is_expired(wd: Watchdog, now: bloodflight.core.types.Timestamp) -> bool {
+    if !wd.ever_fed { return true }
+    let fresh = wd.last_feed.is_fresh(now, wd.timeout) catch {
+        bloodflight.core.types.TimeError.NonMonotonic => return true
+        bloodflight.core.types.TimeError.Overflow => return true
+        bloodflight.core.types.TimeError.Underflow => return true
+        bloodflight.core.types.TimeError.InvalidPeriod => return true
+    }
+    !fresh
+}

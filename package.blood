@@ -1,0 +1,10 @@
+/// BLOODFLIGHT root package manifest (Track A: hardware-independent core).
+/// `caps: []` guarantees the core package cannot acquire host OS capabilities
+/// (filesystem, network, clocks, process spawning, environment, stdio, or FFI).
+Package {
+    name: "bloodflight"
+    version: "0.1.0"
+    src: "."
+    toolchain: "0.0.25"
+    caps: []
+}
